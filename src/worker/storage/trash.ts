@@ -1,7 +1,7 @@
 import { syncSearchResource } from './search';
 import { isImportMarker } from '../../shared/backup.ts';
 import { getJson, listJsonObjects, putJson, requireDataBucket } from "./r2";
-import { binMetaKey, legacyTrashKey, isExpired, normalizeEtag, type StoredBinMeta } from "./bin-state";
+import { binMetaKey, binVersionSequenceKey, legacyTrashKey, isExpired, normalizeEtag, type StoredBinMeta } from "./bin-state";
 import { getBin, type BinMeta } from "./bins";
 import { createBinAlias, readBinAlias, reconcileBinAliasToCanonical, releaseBinAlias, rewriteBinAlias, type BinAliasRecord } from "./bin-alias";
 import { assertBoundSchema } from "./schemas";
@@ -111,7 +111,7 @@ export async function restoreTrashBin(env: Env, id: string, expectedEtag: string
     throw new Error("etag_conflict");
   }
   await syncSearchResource(env, 'bin', id, meta);
-  await bucket.delete(legacyTrashKey(id));
+  await bucket.delete([legacyTrashKey(id), binVersionSequenceKey(id)]);
   if (collectionId && (await getCollection(env, collectionId))?.meta.status !== "active") {
     await detachBinFromCollection(env, id, collectionId);
     const detached = await getBin(env, id);

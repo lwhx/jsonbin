@@ -239,13 +239,16 @@ export function authorizeApiKey(initial: NonNullable<Awaited<ReturnType<typeof r
  * The marker and counts are committed atomically through the R2 ETag CAS. */
 export async function applyAuthorizedUsageDay(
   env: Env, keyId: string, utcDay: string, increment: number, lastAuthorizedAt: string | null,
+  nowMs = Date.now(),
 ): Promise<"applied" | "already_applied" | "missing" | "busy"> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(utcDay) || !Number.isSafeInteger(increment) || increment < 0) return "busy";
   const bucket = requireDataBucket(env);
   const path = keyPath(keyId);
-  const today = new Date().toISOString().slice(0, 10);
-  const cutoffDaily = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-  const cutoffApplied = new Date(Date.now() - 34 * 86400000).toISOString().slice(0, 10);
+  // Use one reference clock for the entire settlement, including retention.
+  if (!Number.isFinite(nowMs)) return "busy";
+  const today = new Date(nowMs).toISOString().slice(0, 10);
+  const cutoffDaily = new Date(nowMs - 30 * 86400000).toISOString().slice(0, 10);
+  const cutoffApplied = new Date(nowMs - 34 * 86400000).toISOString().slice(0, 10);
   for (let attempt = 0; attempt < 8; attempt++) {
     const current = await getJson<StoredKey>(bucket, path);
     if (!current) return "missing";

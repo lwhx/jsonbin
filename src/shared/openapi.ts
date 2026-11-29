@@ -45,6 +45,7 @@ const jsonBody = (schema: Record<string, unknown>) => ({
   content: { "application/json": { schema } },
 });
 
+const historyPolicyBody = { type: 'object', required: ['mode','maxVersions','maxAgeDays','graceHours','protectCurrent','protectPublished','protectPinned','skipLocked'], properties: { mode:{type:'string',enum:['all','count','time','both']}, maxVersions:{type:['integer','null'],minimum:1,maximum:10000}, maxAgeDays:{type:['integer','null'],minimum:1,maximum:3650}, graceHours:{type:'integer',minimum:1,maximum:720}, protectCurrent:{const:true}, protectPublished:{const:true}, protectPinned:{const:true}, skipLocked:{const:true} } };
 const ok = (description = "成功") => ({ "200": { description } });
 const created = (description = "创建成功") => ({ "201": { description } });
 const notFound = { "404": { description: "未找到" } };
@@ -111,7 +112,7 @@ export function generateOpenApiSpec(): Record<string, unknown> {
         patch: op("修改系统默认设置", {
           security: SESSION_ONLY,
           parameters: [etagParameter],
-          requestBody: jsonBody({ type: "object", properties: { defaultVisibility: { type: "string", enum: ["private", "public"] }, defaultTtlSeconds: { type: "integer", nullable: true } } }),
+          requestBody: jsonBody({ type: "object", properties: { defaultVisibility: { type: "string", enum: ["private", "public"] }, defaultTtlSeconds: { type: "integer", nullable: true }, defaultHistoryPolicy: historyPolicyBody } }),
           responses: { ...ok(), "428": { description: "缺少 If-Match" } },
         }),
       },
@@ -418,9 +419,25 @@ export function generateOpenApiSpec(): Record<string, unknown> {
         }),
       },
       "/bins/{id}/versions": {
-        get: op("列出历史版本", { scopes: "history:read", parameters: [idParameter] }),
+        get: op("列出历史版本", { scopes: "history:read", parameters: [idParameter,{name:'limit',in:'query',schema:{type:'integer',minimum:1,maximum:100}},{name:'before',in:'query',schema:{type:'integer'},description:'上一页 nextCursor；必须同时提供 limit'}] }),
+      },
+      "/bins/{id}/versions/stats": {
+        get: op("历史版本统计与清理候选", {security:SESSION_ONLY,parameters:[idParameter]}),
+      },
+      "/bins/{id}/versions/policy": {
+        patch: op("修改单 Bin 历史保留策略", {security:SESSION_ONLY,parameters:[idParameter,etagParameter],requestBody:jsonBody(historyPolicyBody)}),
+      },
+      "/bins/{id}/versions/prune/preview": {
+        post: op("预览最多 100 个可清理历史版本", {security:SESSION_ONLY,parameters:[idParameter]}),
+      },
+      "/bins/{id}/versions/prune": {
+        post: op("按预览及 ETag 清理指定候选", {security:SESSION_ONLY,parameters:[idParameter,etagParameter],requestBody:jsonBody({type:'object',required:['versions'],properties:{versions:{type:'array',maxItems:100,items:{type:'integer'}}}}),responses:{...ok(),'409':{description:'候选已受保护或变化'},'412':{description:'ETag 冲突'}}}),
+      },
+      "/bins/{id}/versions/prune/resume": {
+        post: op("继续已登记的历史清理", {security:SESSION_ONLY,parameters:[idParameter,etagParameter]}),
       },
       "/bins/{id}/versions/{version}": {
+        patch: op("保护或解除保护历史版本", {security:SESSION_ONLY,parameters:[idParameter,{name:'version',in:'path',required:true,schema:{type:'integer'}},etagParameter],requestBody:jsonBody({type:'object',required:['pinned'],properties:{pinned:{type:'boolean'}}})}),
         get: op("读取不可变历史版本", { scopes: "history:read", parameters: [idParameter, { name: "version", in: "path", required: true, schema: { type: "integer" } }] }),
       },
       "/bins/{id}/versions/{version}/restore": {

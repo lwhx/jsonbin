@@ -1,5 +1,6 @@
 import type { BinRecord, MetadataInput, BinVersionRecord, BinVersionList } from "./types";
 
+import type { HistoryPolicy } from '../../../shared/history-policy.ts';
 import type { SchemaIssue } from "../schemas/api";
 
 const endpoint = "/api/v1/bins";
@@ -22,6 +23,9 @@ export class BinApiError extends Error {
       schema_locked: "模型绑定已锁定，请先单独解除模型锁定并保存。",
       schema_unavailable: "模型已删除或不可用，请重新选择。",
       schema_required: "请先绑定数据模型，再锁定或升级修订。",
+      history_prune_pending: "历史清理尚未完成，请先继续清理后再操作。",
+      history_version_protected: "版本已受保护或清理候选已变化，请刷新后重新预览。",
+      history_scan_limit: "历史版本超过单次扫描上限，请联系管理员处理。",
     };
     super((code && schemaMessages[code]) || messages[status] || "操作失败，请稍后重试。当前草稿已保留。");
     this.status = status; this.issues = issues;
@@ -79,8 +83,9 @@ export async function removeBin(id: string, base = endpoint, etag?: string) {
   await request(`${base}/${encodeURIComponent(id)}`, { method: "DELETE", headers: etag ? { "If-Match": etag } : undefined });
 }
 
-export async function listBinVersions(id: string, base = endpoint, signal?: AbortSignal): Promise<BinVersionList> {
-  return (await request(`${base}/${encodeURIComponent(id)}/versions`, { signal })).json();
+export async function listBinVersions(id: string, base = endpoint, signal?: AbortSignal, page?: {limit:number;before?:string}): Promise<BinVersionList> {
+  const params = page ? '?' + new URLSearchParams({limit:String(page.limit),...(page.before?{before:page.before}:{})}) : '';
+  return (await request(`${base}/${encodeURIComponent(id)}/versions${params}`, { signal })).json();
 }
 export async function getBinVersion(id: string, version: number, base = endpoint, signal?: AbortSignal): Promise<BinVersionRecord> {
   const response = await request(`${base}/${encodeURIComponent(id)}/versions/${version}`, { signal });
@@ -91,4 +96,13 @@ export async function restoreBinVersion(id: string, version: number, etag: strin
   return recordResponse(await request(`${base}/${encodeURIComponent(id)}/versions/${version}/restore`, {
     method: "POST", headers: { "If-Match": etag },
   }));
+}
+
+export type HistoryPreview = {etag:string;policy:HistoryPolicy;legacy:boolean;pinnedVersions:number[];pending:number;total:number;storedBytes:number;reclaimableBytes:number;eligibleCount:number;candidates:BinVersionList['items']};
+export async function historyStats(id:string,signal?:AbortSignal):Promise<HistoryPreview> {
+  return (await request(endpoint+'/'+encodeURIComponent(id)+'/versions/stats',{signal})).json();
+}
+export async function changeHistory(id:string,action:'policy'|'prune'|'prune/resume'|number,etag:string,body?:unknown) {
+  const method=action==='policy'||typeof action==='number'?'PATCH':'POST';
+  return (await request(endpoint+'/'+encodeURIComponent(id)+'/versions/'+action,{method,headers:{'Content-Type':'application/json','If-Match':etag},...(body===undefined?{}:{body:JSON.stringify(body)})})).json();
 }

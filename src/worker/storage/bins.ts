@@ -1,12 +1,14 @@
 import { syncSearchResource } from './search';
-import { assertBytes, isImportMarker, validateBusinessValue, MAX_VALUE_BYTES } from '../../shared/backup.ts';
-import { resolveCreateDefaults } from './settings';
+import { assertBytes, canonicalJson, isImportMarker, validateBusinessValue, MAX_VALUE_BYTES } from '../../shared/backup.ts';
+import { resolveCreateDefaults, getSettings } from './settings';
+import { DEFAULT_HISTORY_POLICY, LEGACY_HISTORY_POLICY, type HistoryPolicy } from '../../shared/history-policy.ts';
+import { SystemError } from '../../shared/system.ts';
 import { getJson, putJson, requireDataBucket, listJsonObjects } from "./r2";
 import { assertCollectionAvailable, getCollection, detachBinFromCollection } from "./collections";
 
 import { resolveSchemaBinding, assertBoundSchema } from "./schemas";
 import { SchemaError } from "../validation/schema";
-import { isActiveBin, normalizeEtag, type StoredBinMeta } from "./bin-state";
+import { isActiveBin, normalizeEtag, binVersionSequenceKey, type StoredBinMeta } from "./bin-state";
 export { normalizeEtag } from "./bin-state";
 import { binAliasKey, claimBinAlias, createBinAlias, readBinAlias, reconcileBinAliasToCanonical, releaseBinAlias, type BinAliasRecord } from "./bin-alias";
 export { binAliasKey, createBinAlias, rewriteBinAlias, claimBinAlias, type BinAliasRecord } from "./bin-alias";
@@ -38,6 +40,11 @@ export type BinMeta = {
   purgeState?: "purging";
   purgeEtag?: string;
   lifecycleId?: string;
+  historyPolicy?: HistoryPolicy;
+  versionPins?: number[];
+  historyPrunePending?: number[];
+  /** A unique CAS generation on history mutations; prevents ETag ABA. */
+  historyRevision?: string;
 };
 
 export type BinRecord = {
@@ -100,29 +107,53 @@ function assertWritable(meta: BinMeta, etag: string, expectedEtag?: string) {
   }
 }
 
+/**
+ * Reserve each version number in a separate R2 CAS high-water mark BEFORE
+ * writing the immutable body. It must never move backwards while the Bin
+ * exists, even if the metadata CAS loses or history GC deletes old bodies.
+ * This prevents delayed writers from recreating a pruned version number,
+ * without changing the externally visible metadata ETag during reservation.
+ */
 async function appendVersion(bucket: R2Bucket, id: string, currentVersion: number, value: unknown, message?: string) {
-  let nextVersion = currentVersion + 1;
-  let cursor: string | undefined;
-  do {
-    // Only key names matter here: customMetadata would inflate every LIST
-    // response for no consumer (listBinVersions reads it where it is used).
-    const page = await bucket.list({ prefix: `bins/${id}/versions/`, cursor });
-    for (const object of page.objects) {
-      const number = Number(object.key.split("/").pop()?.replace(/\.json$/, ""));
-      if (Number.isSafeInteger(number)) nextVersion = Math.max(nextVersion, number + 1);
+  const sequenceKey = binVersionSequenceKey(id);
+  let floor = currentVersion + 1;
+  let scan = false;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const sequence = await getJson<{ lastVersion: number }>(bucket, sequenceKey);
+    if (sequence && (!Number.isSafeInteger(sequence.value.lastVersion) || sequence.value.lastVersion < 1))
+      throw new SystemError(503, 'version_sequence_unavailable');
+    // Legacy/restore initialization and unexpected collisions discover existing
+    // orphans once. Normal appends use only bounded reads and conditional PUTs.
+    if (!sequence || scan) {
+      let cursor: string | undefined;
+      do {
+        const page = await bucket.list({ prefix: `bins/${id}/versions/`, cursor });
+        for (const object of page.objects) {
+          const filename = object.key.split('/').pop()!;
+          if (!/^\d{6,}\.json$/.test(filename)) continue;
+          const number = Number(filename.slice(0,-5));
+          if (Number.isSafeInteger(number) && number > 0 && object.key === versionKey(id, number))
+            floor = Math.max(floor, number + 1);
+        }
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+      scan = false;
     }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
-  // Never overwrite an existing version, including an orphan from a failed CAS.
-  for (let attempt = 0; attempt < 8; attempt++, nextVersion++) {
-    if (!Number.isSafeInteger(nextVersion) || nextVersion < 1) throw new Error("version_limit_reached");
+    const nextVersion = Math.max(floor, (sequence?.value.lastVersion ?? 0) + 1);
+    if (!Number.isSafeInteger(nextVersion) || nextVersion < 1) throw new Error('version_limit_reached');
+    const reserved = await putJson(bucket, sequenceKey, {lastVersion: nextVersion}, {
+      onlyIf: sequence ? {etagMatches: normalizeEtag(sequence.etag)} : {etagDoesNotMatch: '*'},
+    });
+    if (!reserved) continue;
     const written = await putJson(bucket, versionKey(id, nextVersion), value, {
-      onlyIf: { etagDoesNotMatch: "*" },
-      customMetadata: message ? { message: message.slice(0, 500) } : undefined,
+      onlyIf: {etagDoesNotMatch: '*'},
+      customMetadata: message ? {message: message.slice(0,500)} : undefined,
     });
     if (written) return nextVersion;
+    floor = nextVersion + 1;
+    scan = true;
   }
-  throw new Error("etag_conflict");
+  throw new Error('etag_conflict');
 }
 
 export async function listBins(env: Env, options?: { tag?: string; favorite?: boolean; pinned?: boolean }): Promise<BinMeta[]> {
@@ -179,6 +210,7 @@ export async function cloneBin(
     schemaId: current.meta.schemaId ?? null,
     schemaRevision: current.meta.schemaRevision ?? null,
     currentVersion: 1,
+    historyPolicy: await getSettings(env).then(r => r.settings.defaultHistoryPolicy ?? DEFAULT_HISTORY_POLICY).catch(() => LEGACY_HISTORY_POLICY),
     size: new TextEncoder().encode(json).byteLength,
     locked: false,
     schemaLocked: false,
@@ -257,6 +289,7 @@ export async function createBin(
     collectionId: input.collectionId ?? null,
     ...binding,
     currentVersion: 1,
+    historyPolicy: defaults.historyPolicy,
     size: new TextEncoder().encode(json).byteLength,
     locked: false,
     schemaLocked: input.schemaLocked ?? false,
@@ -323,19 +356,23 @@ export async function getBin(
   };
 }
 
-export async function listBinVersions(env: Env, id: string) {
+export async function listBinVersions(env: Env, id: string, maxPages?: number) {
   const bucket = requireDataBucket(env);
   const current = await getJson<StoredBinMeta>(bucket, metaKey(id));
   if (!current || !isActiveBin(current.value)) return null;
   const items: BinVersionSummary[] = [];
+  const pending = new Set(current.value.historyPrunePending ?? []);
   let cursor: string | undefined;
+  let pages = 0;
   do {
+    if (maxPages !== undefined && pages++ >= maxPages) throw new SystemError(503, 'history_scan_limit');
     const page = await bucket.list({ prefix: `bins/${id}/versions/`, cursor, include: ["customMetadata"] });
     for (const object of page.objects) {
       const filename = object.key.split("/").pop()!;
       if (!/^\d{6,}\.json$/.test(filename)) continue;
       const version = Number(filename.slice(0, -5));
       if (!Number.isSafeInteger(version) || version < 1 || object.key !== versionKey(id, version)) continue;
+      if (pending.has(version)) continue;
       items.push({
         version,
         createdAt: object.customMetadata?.originalUploadedAt ?? object.uploaded.toISOString(),
@@ -352,7 +389,7 @@ export async function getBinVersion(env: Env, id: string, version: number): Prom
   const bucket = requireDataBucket(env);
   // Retained files of a deleted Bin are only accessible through future trash APIs.
   const current = await getJson<StoredBinMeta>(bucket, metaKey(id));
-  if (!current || !isActiveBin(current.value)) return null;
+  if (!current || !isActiveBin(current.value) || current.value.historyPrunePending?.includes(version)) return null;
   const object = await bucket.get(versionKey(id, version));
   if (!object) return null;
   return { id, version, createdAt: object.customMetadata?.originalUploadedAt ?? object.uploaded.toISOString(), size: object.size,
@@ -363,7 +400,7 @@ export async function restoreBinVersion(env: Env, id: string, version: number, e
   const historical = await getBinVersion(env, id, version);
   if (!historical) return null;
   // Reuse conditional append and metadata CAS; restoration never overwrites history.
-  return updateBin(env, id, historical.value, expectedEtag);
+  return updateBin(env, id, historical.value, expectedEtag, undefined, undefined, true);
 }
 
 export async function updateBin(
@@ -373,7 +410,8 @@ export async function updateBin(
   expectedEtag?: string,
   message?: string,
   /** A meta snapshot the caller already read and asserts against; skips one R2 GET. */
-  snapshot?: { value: StoredBinMeta; etag: string },
+  snapshot?: { value: StoredBinMeta; etag: string; currentValue?: unknown },
+  forceVersion = false,
 ): Promise<BinRecord | null> {
   const bucket = requireDataBucket(env);
   const current = snapshot ?? await getJson<StoredBinMeta>(bucket, metaKey(id));
@@ -385,7 +423,25 @@ export async function updateBin(
   validateBusinessValue(value);
   assertBytes(value, MAX_VALUE_BYTES);
   await assertBoundSchema(env, current.value, value);
-  const nextVersion = await appendVersion(bucket, id, current.value.currentVersion, value, message);
+  // Identical JSON is a no-op after authorization, lock/ETag and schema checks.
+  // An explicit message or historical restore is an intentional checkpoint.
+  if (!forceVersion && !message) {
+    const previous = snapshot && Object.hasOwn(snapshot, 'currentValue')
+      ? { value: snapshot.currentValue }
+      : await getJson<unknown>(bucket, versionKey(id, current.value.currentVersion));
+    if (!previous) throw new Error('version_missing');
+    if (canonicalJson(previous.value) === canonicalJson(value)) {
+      return { meta: current.value, value: previous.value, etag: current.etag };
+    }
+  }
+  let nextVersion: number;
+  try {
+    nextVersion = await appendVersion(bucket, id, current.value.currentVersion, value, message);
+  } catch (error) {
+    const latest = await getJson<StoredBinMeta>(bucket, metaKey(id));
+    if (latest && !isImportMarker(latest.value) && latest.value.purgeState) await bucket.delete(binVersionSequenceKey(id));
+    throw error;
+  }
   const now = new Date().toISOString();
   const json = JSON.stringify(value);
 
@@ -405,7 +461,7 @@ export async function updateBin(
   if (!written) {
     // A purge may have raced this in-flight append; don't leave its new orphan behind.
     const latest = await getJson<StoredBinMeta>(bucket, metaKey(id));
-    if (latest && !isImportMarker(latest.value) && latest.value.purgeState) await bucket.delete(versionKey(id, nextVersion));
+    if (latest && !isImportMarker(latest.value) && latest.value.purgeState) await bucket.delete([versionKey(id, nextVersion), binVersionSequenceKey(id)]);
     throw new Error("etag_conflict");
   }
 
@@ -425,7 +481,7 @@ export async function transformBin(env: Env, id: string, transform: (value: unkn
   // The snapshot transformBin already loaded IS the CAS baseline: re-reading
   // the metadata inside updateBin would fetch the identical bytes.
   return updateBin(env, id, transform(current.value), current.etag, undefined,
-    { value: current.meta, etag: current.etag });
+    { value: current.meta, etag: current.etag, currentValue: current.value });
 }
 
 export async function deleteBin(env: Env, id: string, expectedEtag?: string) {
@@ -525,6 +581,7 @@ export async function updateBinMetadata(
   if (!current) return null;
   const unlockOnly = input.locked === false && Object.keys(input).length === 1;
   assertWritable(unlockOnly ? { ...current.meta, locked: false } : current.meta, current.etag, expectedEtag);
+  if (input.locked === true && current.meta.historyPrunePending?.length) throw new SystemError(409, 'history_prune_pending');
   await assertCollectionAvailable(env, input.collectionId);
 
   const changedSlug = input.slug !== undefined && input.slug !== current.meta.slug;

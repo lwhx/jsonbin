@@ -1,4 +1,5 @@
-export type UserDefaults = { defaultVisibility: 'private' | 'public'; defaultTtlSeconds: number | null };
+import type { HistoryPolicy } from './history-policy.ts';
+export type UserDefaults = { defaultVisibility: 'private' | 'public'; defaultTtlSeconds: number | null; defaultHistoryPolicy?: HistoryPolicy };
 export type SystemSettings = UserDefaults & { schemaVersion: 1; updatedAt: string | null };
 export type SettingsRecord = { settings: SystemSettings; etag: string };
 export type SettingsPatch = Partial<UserDefaults>;

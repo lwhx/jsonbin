@@ -1,3 +1,4 @@
+import type { HistoryPolicy } from '../../../shared/history-policy.ts';
 export type BinMeta = {
   id: string;
   name: string;
@@ -18,6 +19,8 @@ export type BinMeta = {
   updatedAt: string;
   expiresAt: string | null;
   contentSearchMode?: "off" | "keys" | "all";
+  historyPolicy?: HistoryPolicy;
+  versionPins?: number[];
   publishedVersion?: number | null;
   publishedAt?: string | null;
 };
@@ -25,4 +28,4 @@ export type BinRecord = { meta: BinMeta; value: unknown; etag: string };
 export type MetadataInput = Pick<BinMeta, "name" | "slug" | "tags" | "favorite" | "pinned" | "description" | "visibility" | "collectionId" | "schemaId" | "schemaLocked" | "expiresAt" | "contentSearchMode"> & { refreshSchema?: boolean };
 export type BinVersionSummary = { version: number; createdAt: string; size: number; message?: string };
 export type BinVersionRecord = BinVersionSummary & { id: string; value: unknown; etag: string };
-export type BinVersionList = { items: BinVersionSummary[]; currentVersion: number; total: number };
+export type BinVersionList = { items: BinVersionSummary[]; currentVersion: number; total: number; nextCursor?: string | null };

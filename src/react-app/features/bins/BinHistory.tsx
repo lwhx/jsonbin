@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getBinVersion, listBinVersions } from "./api";
 import type { BinRecord } from "./types";
+import { HistoryManager } from './HistoryManager';
 
 const JsonDiff = lazy(() => import("./JsonDiff"));
 
@@ -9,17 +10,19 @@ export default function BinHistory({ record, dark, busy, onRestore, onPublish }:
   record: BinRecord; dark: boolean; busy: boolean; onRestore: (version: number) => void; onPublish?: (version: number) => void;
 }) {
   const { id, currentVersion, locked, publishedVersion } = record.meta;
-  const versions = useQuery({ queryKey: ["bin-versions", id, currentVersion],
-    queryFn: ({ signal }) => listBinVersions(id, undefined, signal), retry: false });
+  const [cursors,setCursors]=useState<(string|undefined)[]>([undefined]);
+  const before=cursors.at(-1);
+  const versions = useQuery({ queryKey: ["bin-versions", id, currentVersion, record.etag, before],
+    queryFn: ({ signal }) => listBinVersions(id, undefined, signal,{limit:20,before}), retry: false });
   const [selected, setSelected] = useState<number | null>(null);
   const [compared, setCompared] = useState<number | "current">("current");
   const items = versions.data?.items ?? [];
   const left = selected ?? items.find(item => item.version !== currentVersion)?.version ?? currentVersion;
   const right = compared === "current" ? currentVersion : compared;
-  const original = useQuery({ queryKey: ["bin-version", id, left],
+  const original = useQuery({ queryKey: ["bin-version", id, left, record.etag],
     queryFn: ({ signal }) => getBinVersion(id, left, undefined, signal),
     enabled: Boolean(versions.data), staleTime: Infinity, retry: false });
-  const modified = useQuery({ queryKey: ["bin-version", id, right],
+  const modified = useQuery({ queryKey: ["bin-version", id, right, record.etag],
     queryFn: ({ signal }) => getBinVersion(id, right, undefined, signal),
     enabled: Boolean(versions.data) && compared !== "current", staleTime: Infinity, retry: false });
   const error = versions.error ?? original.error ?? (compared !== "current" ? modified.error : null);
@@ -36,16 +39,18 @@ export default function BinHistory({ record, dark, busy, onRestore, onPublish }:
   return <div className="bin-history">
     <div className="history-heading"><h2>版本历史</h2><span>共 {versions.data.total} 个版本 · 当前 v{currentVersion}{publishedVersion && ` · 已发布 v${publishedVersion}`}</span></div>
     <p className="history-hint">恢复会将所选内容保存为新版本；发布会将生产只读指针指向所选版本。</p>
+    <HistoryManager record={record} selected={left} onChanged={()=>{setSelected(null);setCompared('current');setCursors([undefined]);}}/>
     <div className="history-table-wrap"><table className="history-table"><caption>已保存的版本</caption>
       <thead><tr><th scope="col">版本</th><th scope="col">保存时间</th><th scope="col">变更说明</th><th scope="col">大小</th><th scope="col">操作</th></tr></thead>
       <tbody>{items.map(item => <tr key={item.version}>
-        <th scope="row">v{item.version}{item.version === currentVersion && <span>（当前）</span>}{publishedVersion === item.version && <span title="当前已发布"> 🚀</span>}</th>
+        <th scope="row">v{item.version}{item.version === currentVersion && <span>（当前）</span>}{publishedVersion === item.version && <span title="当前已发布"> 🚀</span>}{record.meta.versionPins?.includes(item.version)&&<span title="永久保护">（保护）</span>}</th>
         <td>{new Date(item.createdAt).toLocaleString("zh-CN")}</td>
         <td style={{ maxWidth: "260px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={item.message}>{item.message || <span style={{ color: "var(--muted)" }}>—</span>}</td>
         <td>{item.size} B</td>
         <td><button className="secondary-button" aria-pressed={left === item.version} onClick={() => setSelected(item.version)}>查看 v{item.version}</button></td>
       </tr>)}</tbody>
     </table></div>
+    <div className="history-controls"><button className="secondary-button" disabled={cursors.length===1} onClick={()=>{setCursors(c=>c.slice(0,-1));setSelected(null);setCompared('current');}}>上一页</button><span>第 {cursors.length} 页</span><button className="secondary-button" disabled={!versions.data.nextCursor} onClick={()=>{if(versions.data.nextCursor)setCursors(c=>[...c,versions.data.nextCursor!]);setSelected(null);setCompared('current');}}>下一页</button></div>
     <div className="history-controls">
       <label>原始版本<select aria-label="原始版本" value={left} onChange={event => setSelected(Number(event.target.value))}>
         {items.map(item => <option key={item.version} value={item.version}>v{item.version}</option>)}
