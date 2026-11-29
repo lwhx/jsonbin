@@ -406,11 +406,18 @@ test("历史加载可重试，恢复网络失败、锁定和登录过期不丢�
   const first = await create(page);
   const path = `/api/v1/bins/${first.meta.id}`;
   await edit(page, '{"draft":true}');
-  await page.route(`**${path}/versions`, route => route.abort("connectionfailed"));
+  // Match the list endpoint by pathname, including pagination query parameters,
+  // without intercepting version content or management endpoints.
+  const historyListUrl = (url: URL) => url.pathname === `${path}/versions`;
+  const failedRequest = page.waitForRequest(historyListUrl);
+  await page.route(historyListUrl, route => route.abort("connectionfailed"));
   await page.getByRole("tab", { name: "历史版本", exact: true }).click();
+  expect(new URL((await failedRequest).url()).searchParams.get("limit")).toBe("20");
   await expect(page.getByRole("tabpanel", { name: "历史版本" }).getByRole("alert")).toContainText("无法连接");
-  await page.unroute(`**${path}/versions`);
+  await page.unroute(historyListUrl);
+  const retried = page.waitForResponse(response => historyListUrl(new URL(response.url())) && response.ok());
   await page.getByRole("button", { name: "重试版本历史", exact: true }).click();
+  expect(new URL((await retried).url()).searchParams.get("limit")).toBe("20");
   const restore = page.getByRole("button", { name: "恢复 v1", exact: true });
   await expect(restore).toBeEnabled();
   const restoreUrl = `**${path}/versions/1/restore`;
