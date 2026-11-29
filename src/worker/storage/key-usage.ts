@@ -32,7 +32,7 @@ export async function settleRecentKeyUsage(
     const limit = 100;
     let failed = pending.length > limit;
     for (const [id, observation] of pending.slice(0, limit)) {
-      const status = await applyAuthorizedUsageDay(env, id, day, observation.count, observation.lastUsedAt);
+      const status = await applyAuthorizedUsageDay(env, id, day, observation.count, observation.lastUsedAt, nowMs);
       if (status === 'applied') result.applied++;
       if (status === 'busy') failed = true;
     }
