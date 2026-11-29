@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Opt-in SEC-002 authentication, Key and 429 tests on the isolated Preview.
 import { randomUUID } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { previewOrigin, SEC002_PREVIEW_ORIGIN } from './check-sec002-preview.mjs';
 
 export async function credentialedSmoke({ password, username = 'preview-admin',
@@ -38,8 +39,13 @@ export async function credentialedSmoke({ password, username = 'preview-admin',
     const login = await expect('Preview login', '/auth/login', 200, {
       method: 'POST', value: { username, password },
     });
-    cookie = login.headers.get('set-cookie')?.split(';')[0] || '';
-    if (!cookie.includes('=')) throw Error('Missing Preview session Cookie');
+    // 使用 getSetCookie() 精确提取 jb_session=，避免多 Set-Cookie 头时误取其他 Cookie。
+    const setCookies = typeof login.headers.getSetCookie === 'function'
+      ? login.headers.getSetCookie()
+      : (login.headers.get('set-cookie') ? [login.headers.get('set-cookie')] : []);
+    const sessionHeader = setCookies.find(header => header.trim().startsWith('jb_session='));
+    cookie = sessionHeader ? sessionHeader.split(';')[0].trim() : '';
+    if (!cookie.startsWith('jb_session=')) throw Error('Missing Preview session Cookie');
     const marker = randomUUID();
     const newBin = async visibility => {
       const res = await expect('Create test ' + visibility + ' Bin', '/bins', 201, {
@@ -135,9 +141,22 @@ async function main() {
   for (const warning of out.cleanupWarnings) console.log('WARN ' + warning);
   if (!out.ok) process.exitCode = 1;
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    const entry = realpathSync(process.argv[1]);
+    const self = realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === 'win32'
+      ? entry.toLowerCase() === self.toLowerCase()
+      : entry === self;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
   main().catch(err => {
-    // Never print tokens, cookie headers, user-provided JSON or credentials.
+    // 禁止输出令牌、Cookie 头、用户 JSON 或凭据。
     console.error('SEC-002 Preview auth smoke: FAIL ' + String(err?.message || err).slice(0,150));
     process.exitCode = 1;
   });

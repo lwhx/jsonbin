@@ -55,15 +55,41 @@ function isObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === "object" && !Array.isArray(val);
 }
 
-function deepClone<T>(val: T): T {
+const MAX_PATCH_NODES = 50_000;
+const MAX_PATCH_DEPTH = 64;
+const MAX_PATCH_BYTES = 4 * 1024 * 1024;
+
+type CloneBudget = { nodes: number; bytes: number };
+
+/**
+ * 深拷贝并强制校验节点总数、累计估算字节数与最大深度，阻止 JSON Patch `copy` 指数放大触发 OOM DoS。
+ */
+function deepClone<T>(val: T, budget: CloneBudget, opIndex: number, path: string, depth = 0): T {
+  if (depth > MAX_PATCH_DEPTH) {
+    throw new JsonPatchError("patch_too_large", opIndex, path, 413);
+  }
+  budget.nodes++;
+  if (typeof val === "string") budget.bytes += val.length + 2;
+  else if (val === null || typeof val !== "object") budget.bytes += 8;
+  else budget.bytes += 2;
+  if (budget.nodes > MAX_PATCH_NODES || budget.bytes > MAX_PATCH_BYTES) {
+    throw new JsonPatchError("patch_too_large", opIndex, path, 413);
+  }
   if (val === null || typeof val !== "object") return val;
-  if (Array.isArray(val)) return val.map(deepClone) as unknown as T;
+  if (Array.isArray(val)) {
+    return val.map(item => deepClone(item, budget, opIndex, path, depth + 1)) as unknown as T;
+  }
   const out = Object.create(null) as Record<string, unknown>;
   for (const [k, v] of Object.entries(val)) {
+    budget.bytes += k.length + 4;
+    if (budget.bytes > MAX_PATCH_BYTES) {
+      throw new JsonPatchError("patch_too_large", opIndex, path, 413);
+    }
+    const cloned = deepClone(v, budget, opIndex, path, depth + 1);
     if (k === "__proto__" || k === "constructor" || k === "prototype") {
-      Object.defineProperty(out, k, { value: deepClone(v), enumerable: true, configurable: true, writable: true });
+      Object.defineProperty(out, k, { value: cloned, enumerable: true, configurable: true, writable: true });
     } else {
-      out[k] = deepClone(v);
+      out[k] = cloned;
     }
   }
   return out as T;
@@ -147,8 +173,8 @@ function getPointerValue(root: unknown, tokens: string[], opIndex: number, origi
   throw new JsonPatchError("target_not_found", opIndex, originalPath);
 }
 
-function applyAdd(root: unknown, tokens: string[], value: unknown, opIndex: number, path: string): unknown {
-  const clonedValue = deepClone(value);
+function applyAdd(root: unknown, tokens: string[], value: unknown, opIndex: number, path: string, budget: CloneBudget): unknown {
+  const clonedValue = deepClone(value, budget, opIndex, path, tokens.length);
   if (tokens.length === 0) {
     return clonedValue;
   }
@@ -212,7 +238,8 @@ export function applyJsonPatch(doc: unknown, patch: JsonPatchOperation[]): unkno
   }
 
   // Work on a deep clone to maintain complete atomicity
-  let currentDoc = deepClone(doc);
+  const budget: CloneBudget = { nodes: 0, bytes: 0 };
+  let currentDoc = deepClone(doc, budget, 0, "");
 
   for (let i = 0; i < patch.length; i++) {
     const op = patch[i];
@@ -228,7 +255,7 @@ export function applyJsonPatch(doc: unknown, patch: JsonPatchOperation[]): unkno
         // RFC 6902: add/replace/test carry a REQUIRED value member; an absent
         // member is a malformed operation, not an implicit undefined.
         if (!Object.hasOwn(op, "value")) throw new JsonPatchError("missing_value", i, path);
-        currentDoc = applyAdd(currentDoc, tokens, op.value, i, path);
+        currentDoc = applyAdd(currentDoc, tokens, op.value, i, path, budget);
         break;
       }
       case "remove": {
@@ -240,15 +267,15 @@ export function applyJsonPatch(doc: unknown, patch: JsonPatchOperation[]): unkno
         // Target must exist
         getPointerValue(currentDoc, tokens, i, path);
         if (tokens.length === 0) {
-          currentDoc = deepClone(op.value);
+          currentDoc = deepClone(op.value, budget, i, path);
         } else {
           const { parent, lastKey } = resolveParent(currentDoc, tokens, i, path);
-          const clonedVal = deepClone(op.value);
+          const clonedVal = deepClone(op.value, budget, i, path, tokens.length);
           if (Array.isArray(parent)) {
             const idx = Number(lastKey);
             parent[idx] = clonedVal;
           } else if (isObject(parent)) {
-            parent[lastKey] = clonedVal;
+            Object.defineProperty(parent, lastKey, { value: clonedVal, enumerable: true, configurable: true, writable: true });
           }
         }
         break;
@@ -274,7 +301,7 @@ export function applyJsonPatch(doc: unknown, patch: JsonPatchOperation[]): unkno
 
         const val = getPointerValue(currentDoc, fromTokens, i, op.from);
         currentDoc = applyRemove(currentDoc, fromTokens, i, op.from);
-        currentDoc = applyAdd(currentDoc, tokens, val, i, path);
+        currentDoc = applyAdd(currentDoc, tokens, val, i, path, budget);
         break;
       }
       case "copy": {
@@ -283,7 +310,7 @@ export function applyJsonPatch(doc: unknown, patch: JsonPatchOperation[]): unkno
         }
         const fromTokens = parsePointer(op.from, i);
         const val = getPointerValue(currentDoc, fromTokens, i, op.from);
-        currentDoc = applyAdd(currentDoc, tokens, val, i, path);
+        currentDoc = applyAdd(currentDoc, tokens, val, i, path, budget);
         break;
       }
       case "test": {

@@ -73,7 +73,7 @@ export class RateLimitError extends JsonBinError {
   constructor(message = "Rate Limit Exceeded", retryAfter = 60, data?: unknown) {
     super(message, 429, data);
     this.name = "RateLimitError";
-    this.retryAfter = retryAfter;
+    this.retryAfter = Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : 60;
   }
 }
 
@@ -82,6 +82,28 @@ export class ServerError extends JsonBinError {
     super(message, statusCode, data);
     this.name = "ServerError";
   }
+}
+
+/**
+ * 解析 HTTP Retry-After 响应头：支持非负秒数及 RFC 9110 HTTP-date 格式，
+ * 异常值一律回退为默认秒数，绝不返回 NaN。
+ */
+export function parseRetryAfter(raw: string | null | undefined, fallback = 60): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.ceil(seconds);
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    const deltaSeconds = Math.ceil((parsedDate - Date.now()) / 1000);
+    return deltaSeconds > 0 ? deltaSeconds : 0;
+  }
+
+  return fallback;
 }
 
 export function mapHttpError(status: number, body: any, headers?: Headers): JsonBinError {
@@ -104,7 +126,7 @@ export function mapHttpError(status: number, body: any, headers?: Headers): Json
     case 428:
       return new PreconditionRequiredError(message, body);
     case 429: {
-      const retryAfter = Number(headers?.get("Retry-After") || 60);
+      const retryAfter = parseRetryAfter(headers?.get("Retry-After"), 60);
       return new RateLimitError(message, retryAfter, body);
     }
     default:

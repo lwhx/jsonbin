@@ -22,7 +22,7 @@ export async function exportData(env: Env, query: ExportQuery): Promise<ExportPa
     if (query.scope === 'bin' && query.format === 'value') return await exportCurrentValue(bucket, query.id);
     const settings = await getSettings(env);
     const p: BackupPackage = { format: 'jsonbin-backup', schemaVersion: 2, appVersion: version, exportedAt: new Date().toISOString(), scope: query.scope === 'bin' ? { kind: 'bin', id: query.id } : { kind: query.scope },
-      settings: { defaultVisibility: settings.settings.defaultVisibility, defaultTtlSeconds: settings.settings.defaultTtlSeconds }, collections: [], schemas: [], bins: [], templates: [], purged: [] };
+      settings: { defaultVisibility: settings.settings.defaultVisibility, defaultTtlSeconds: settings.settings.defaultTtlSeconds, ...(settings.settings.defaultHistoryPolicy ? { defaultHistoryPolicy: settings.settings.defaultHistoryPolicy } : {}) }, collections: [], schemas: [], bins: [], templates: [], purged: [] };
     const checks: (() => Promise<void>)[] = []; let businessBytes = 0, objectCount = 1;
     function budget(value: unknown) { businessBytes += new TextEncoder().encode(JSON.stringify(value)).length; if (businessBytes > MAX_BACKUP_BYTES) throw new SystemError(413, 'payload_too_large'); }
     async function read(key: string) {
@@ -36,7 +36,7 @@ export async function exportData(env: Env, query: ExportQuery): Promise<ExportPa
       const [, namespace, id] = match, { object, value } = await read(key);
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw new SystemError(409, 'backup_unavailable');
       const meta = value as Record<string, unknown>;
-      if (meta.id !== id || isImportMarker(meta) || meta.purgeState === 'purging' || meta.status === 'deleting') throw new SystemError(409, 'backup_unavailable');
+      if (meta.id !== id || isImportMarker(meta) || meta.purgeState === 'purging' || (Array.isArray(meta.historyPrunePending) && meta.historyPrunePending.length > 0) || meta.status === 'deleting') throw new SystemError(409, 'backup_unavailable');
       const checkMeta = async () => {
         if ((await bucket.head(key))?.etag !== object.etag || (namespace === 'trash/bins' && await bucket.head(`bins/${id}/meta.json`))) throw new SystemError(409, 'backup_changed');
       };

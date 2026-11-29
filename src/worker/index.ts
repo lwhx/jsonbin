@@ -2,6 +2,7 @@ import systemRoutes from './routes/system';
 import searchRoutes from './routes/search';
 import { recordActivity } from "./activity";
 import { pruneActivity } from "./storage/activity";
+import { sweepHistory } from "./storage/history";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { secureHeaders } from "hono/secure-headers";
@@ -132,7 +133,7 @@ app.use(
     origin: (origin, c) => {
       return origin === applicationOrigin(c.req.raw, c.env) ? origin : null;
     },
-    allowHeaders: ["Content-Type", "Authorization", "If-Match"],
+    allowHeaders: ["Content-Type", "Authorization", "If-Match", "If-None-Match", "X-JSONBin-Message"],
     exposeHeaders: ["ETag", "X-JSONBin-Version", "X-Request-ID", "Retry-After"],
     allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     credentials: true,
@@ -163,7 +164,8 @@ app.get("/api/v1/openapi.json", (c) => {
  * No user content, keys, cookies or runtime secrets are used by the renderer.
  */
 app.get("/api/v1/openapi.txt", (c) => {
-  const text = renderOpenApiTxt(generateOpenApiSpec(), new URL(c.req.url).origin);
+  // 遵循 APP_ORIGIN 规范来源策略，避免未受信任 Host 或代理地址污染导出指南
+  const text = renderOpenApiTxt(generateOpenApiSpec(), applicationOrigin(c.req.raw, c.env) ?? "");
   return c.body(text, 200, {
     "Content-Type": "text/plain; charset=utf-8",
     "Content-Disposition": 'attachment; filename="jsonbin-api-guide.txt"',
@@ -237,6 +239,10 @@ export default {
     // Never block scheduled Bin/Webhook maintenance if cleanup is unavailable.
     const scheduledAt = controller.scheduledTime ?? Date.now();
     const utc = new Date(scheduledAt);
+    if (Number.isFinite(controller.scheduledTime)) {
+      const [history] = await Promise.allSettled([sweepHistory(env, scheduledAt)]);
+      if (history.status === "rejected") console.error("scheduled_history_sweep_failed", { requestId });
+    }
     if (utc.getUTCHours() === 3 && utc.getUTCMinutes() === 0) {
       const [loginCleanup] = await Promise.allSettled([pruneExpiredPasswordGuards(env, scheduledAt)]);
       if (loginCleanup.status === "rejected") console.error("scheduled_login_guard_cleanup_failed", { requestId });

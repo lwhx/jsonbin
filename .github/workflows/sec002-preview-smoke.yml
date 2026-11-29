@@ -29,8 +29,8 @@ jobs:
           set -euo pipefail
           failure_streak=0
           for attempt in $(seq 1 45); do
-            status="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
-              --jq '[.check_runs[] | select(.name == "Workers Builds: jsonbin")] | sort_by(.started_at) | last | if . == null then "pending" else (.status + "/" + (.conclusion // "pending")) end' 2>/dev/null)" || status="pending"
+            status="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" \
+              --jq '[.[].check_runs[] | select(.name == "Workers Builds: jsonbin")] | sort_by(.started_at) | last | if . == null then "pending" else (.status + "/" + (.conclusion // "pending")) end' 2>/dev/null)" || status="pending"
             echo "Cloudflare Preview deployment: ${status}"
             case "${status}" in
               completed/success) exit 0 ;;

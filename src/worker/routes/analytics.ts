@@ -15,7 +15,8 @@ app.use("*", managementSession);
 
 app.get("/overview", async (c) => {
   const range = c.req.query("range") || "24h";
-  const hours = range === "1h" ? 1 : range === "7d" ? 168 : range === "30d" ? 720 : 24;
+  const hours = shadowComparisonRange(range);
+  if (!hours) return c.json({ error: "invalid_range" }, 400);
   const data = await queryAnalytics(c.env, hours);
   return c.json(data);
 });

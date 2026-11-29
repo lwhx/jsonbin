@@ -1,4 +1,6 @@
 import { auditRequest } from "../activity";
+import { historyPolicySchema } from "../../shared/history-policy.ts";
+import { previewHistory, setHistoryPolicy, setVersionPin, pruneHistory, resumeHistoryPrune } from "../storage/history";
 import { publicCurrentJsonResponse } from "../lib/public-bin-response";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
@@ -8,8 +10,9 @@ import { managementSession, readBoundedJson } from "../lib/system-http";
 import { SystemError } from "../../shared/system";
 import { MAX_VALUE_BYTES } from "../../shared/backup";
 import { conditionalGet, matchesIfNoneMatch } from "../middleware/conditional";
+import { normalizeEtag } from "../storage/bin-state";
 import { limitAnonymousRequest } from "../storage/rate-limit";
-import { detectFormat, formatContentType, serializeContent } from "../lib/format-serializers";
+import { detectFormat, formatContentType, serializeContent, type ExportFormat } from "../lib/format-serializers";
 import {
   cloneBin,
   createBin,
@@ -28,6 +31,7 @@ import {
   type BinRecord,
 } from "../storage/bins";
 import { createTemplate } from "../storage/templates";
+import { readTrash } from "../storage/trash";
 import { mergePatch, readValue, valuePath, writeValue } from "../validation/json-operations";
 import { applyJsonPatch, JsonPatchError, type JsonPatchOperation } from "../validation/json-patch";
 
@@ -55,9 +59,16 @@ const checkBinMutationAccess: MiddlewareHandler<{ Bindings: Env; Variables: Vari
   const id = c.req.param("id");
   if (!id) return next();
 
-  const current = await getBin(c.env, id);
-  if (current && !checkResourceAccess(key, { type: "bin", id: current.meta.id, collectionId: current.meta.collectionId })) {
+  const current = await getBinMetadata(c.env, id);
+  if (current && !checkResourceAccess(key, { type: "bin", id: current.value.id, collectionId: current.value.collectionId })) {
     return c.json({ error: "resource_forbidden" }, 403);
+  }
+  // 防止受限 Key 通过重复 DELETE 探测或操作未授权的已软删除/已过期 Bin
+  if (!current && c.req.method === "DELETE") {
+    const trashed = await readTrash(c.env, id);
+    if (trashed && !checkResourceAccess(key, { type: "bin", id: trashed.meta.id, collectionId: trashed.meta.collectionId })) {
+      return c.json({ error: "resource_forbidden" }, 403);
+    }
   }
   // Pin the exact snapshot the resource verdict was computed on. Unpreconditioned
   // writes (PUT/DELETE without If-Match) must commit against it or fail with 412:
@@ -73,17 +84,32 @@ app.use("*", async (c, next) => { c.header("Cache-Control", "no-store"); await n
 // Conditional reads: If-None-Match turns unchanged GETs into empty 304s.
 app.use("*", conditionalGet);
 
+/** 剥离 URL 路径末尾的格式协商扩展名（如 .yaml/.yml/.toml/.env），还原原始 ID 或 Slug。 */
+function stripFormatExtension(value: string): string {
+  return value.replace(/\.(?:yaml|yml|toml|env)$/i, "");
+}
+
+/** 为非 JSON 表示派生格式区分 ETag，避免不同 Accept/格式共用同一 304 缓存键。 */
+function representationEtag(etag: string, format: ExportFormat): string {
+  if (format === "json") return etag;
+  return `"${normalizeEtag(etag)}-${format}"`;
+}
+
 const readCurrent: MiddlewareHandler<{ Bindings: Env; Variables: Variables }> = async (c, next) => {
-  const id = c.req.param("id")!;
+  const rawId = c.req.param("id")!;
+  const id = stripFormatExtension(rawId);
+  const format = detectFormat(c.req.url, c.req.header("Accept"));
   const serve = async (metadata: Awaited<ReturnType<typeof getBinMetadata>>): Promise<void> => {
     // This route only: the other read paths still need their value for JSON
     // pointer processing, published-version resolution, or representation.
     const isCurrentRecord = /^\/api\/v1\/bins\/[^/]+\/?$/.test(new URL(c.req.url).pathname);
     const condition = c.req.header("If-None-Match");
-    if (metadata && c.req.method === "GET" && isCurrentRecord && condition && matchesIfNoneMatch(condition, metadata.etag)) {
+    const effectiveEtag = metadata ? representationEtag(metadata.etag, format) : "";
+    if (metadata && c.req.method === "GET" && isCurrentRecord && condition && matchesIfNoneMatch(condition, effectiveEtag)) {
       // Authentication, resource-scoped key grants, TTL and public rate limits
       // have all been checked before returning an empty, metadata-only 304.
-      c.header("ETag", metadata.etag);
+      c.header("ETag", effectiveEtag);
+      c.header("Vary", "Accept");
       c.header("X-JSONBin-Version", String(metadata.value.currentVersion));
       c.res = c.body(null, 304);
       return;
@@ -94,7 +120,7 @@ const readCurrent: MiddlewareHandler<{ Bindings: Env; Variables: Variables }> = 
     if (metadata && isCurrentRecord && c.req.method === "GET" &&
         metadata.value.visibility === "public" && !c.get("user") &&
         !c.req.raw.headers.has("Authorization") &&
-        detectFormat(c.req.url, c.req.header("Accept")) === "json") {
+        format === "json") {
       c.set("publicBinSnapshot", metadata);
       await next();
       return;
@@ -174,7 +200,7 @@ const metadataSchema = z.object({
   expiresAt: expiresAtSchema,
 }).strict().refine((input) => Object.keys(input).length > 0);
 
-app.onError((error, c) => {
+const handleBinError = (error: Error, c: any) => {
   if (error instanceof SystemError) return c.json({ error: error.code }, error.status as 400);
   if (error.message === "slug_conflict") return c.json({ error: "slug_conflict" }, 409);
   if (error.message === "invalid_slug") return c.json({ error: "invalid_slug" }, 422);
@@ -191,8 +217,11 @@ app.onError((error, c) => {
   }
   if (error.message === "collection_unavailable") return c.json({ error: "collection_unavailable" }, 409);
   if (error.message === "collection_delete_conflict") return c.json({ error: "collection_delete_conflict" }, 409);
+  if (error.message === "version_missing" || error.message === "schema_revision_missing") return c.json({ error: error.message }, 409);
   throw error;
-});
+};
+
+app.onError(handleBinError);
 
 function parseVersion(value: string) {
   if (!/^[1-9]\d*$/.test(value)) return null;
@@ -217,9 +246,52 @@ async function parseBoundedBody<T = unknown>(c: { req: { raw: Request } }, limit
 }
 
 app.get("/:id/versions", requireAccess("history:read"), checkBinMutationAccess, async (c) => {
-  const versions = await listBinVersions(c.env, c.req.param("id"));
+  const limit = c.req.query("limit"), before = c.req.query("before");
+  // 严格校验正整数 limit（拒绝前导零与超界）及依赖 limit 的 before 游标
+  if (limit !== undefined && (!/^[1-9]\d*$/.test(limit) || Number(limit) > 100)) return c.json({ error: "invalid_query" }, 400);
+  if (before !== undefined && (limit === undefined || parseVersion(before) === null)) return c.json({ error: "invalid_query" }, 400);
+  const versions = await listBinVersions(c.env, c.req.param("id"), limit === undefined ? undefined : 20);
   if (!versions) return c.json({ error: "not_found" }, 404);
-  return c.json(versions);
+  if (limit === undefined) return c.json(versions);
+  const eligible = versions.items.filter(v => before === undefined || v.version < Number(before));
+  const items = eligible.slice(0, Number(limit));
+  return c.json({ ...versions, items, nextCursor: eligible.length > items.length ? String(items.at(-1)!.version) : null });
+});
+
+// 所有破坏性历史管理操作仅允许 Session Cookie，禁止 Bearer Key
+app.get("/:id/versions/stats", managementSession, async (c) => c.json(await previewHistory(c.env, c.req.param("id"))));
+app.patch("/:id/versions/policy", managementSession, async (c) => {
+  const input = historyPolicySchema.safeParse(await parseBoundedBody(c, BINS_META_LIMIT));
+  if (!input.success) return c.json({ error: "validation_failed" }, 422);
+  const result = await setHistoryPolicy(c.env, c.req.param("id"), input.data, c.req.header("If-Match") ?? "");
+  c.header("ETag", result.etag);
+  await auditRequest(c, "bin.history_policy_updated", c.req.param("id"));
+  return c.json(result);
+});
+app.post("/:id/versions/prune/preview", managementSession, async (c) => c.json(await previewHistory(c.env, c.req.param("id"))));
+app.post("/:id/versions/prune", managementSession, async (c) => {
+  const input = z.object({ versions: z.array(z.number().int().positive().max(Number.MAX_SAFE_INTEGER)).min(1).max(100) }).strict().safeParse(await parseBoundedBody(c, BINS_META_LIMIT));
+  if (!input.success) return c.json({ error: "validation_failed" }, 422);
+  const result = await pruneHistory(c.env, c.req.param("id"), input.data.versions, c.req.header("If-Match") ?? "");
+  c.header("ETag", result.etag);
+  // 仅当实际发生了物理删除时写入审计日志，物理删除成功但清除 CAS 冲突时也不漏记审计
+  if (result.deleted || result.physicallyDeleted) await auditRequest(c, "bin.history_pruned", c.req.param("id"));
+  return c.json({ deleted: result.deleted, pending: result.pending });
+});
+app.post("/:id/versions/prune/resume", managementSession, async (c) => {
+  const result = await resumeHistoryPrune(c.env, c.req.param("id"), c.req.header("If-Match") ?? "");
+  c.header("ETag", result.etag);
+  if (result.deleted) await auditRequest(c, "bin.history_pruned", c.req.param("id"));
+  return c.json({ deleted: result.deleted, pending: result.pending });
+});
+app.patch("/:id/versions/:version", managementSession, async (c) => {
+  const version = parseVersion(c.req.param("version"));
+  const input = z.object({ pinned: z.boolean() }).strict().safeParse(await parseBoundedBody(c, BINS_META_LIMIT));
+  if (version === null || !input.success) return c.json({ error: "validation_failed" }, 422);
+  const result = await setVersionPin(c.env, c.req.param("id"), version, input.data.pinned, c.req.header("If-Match") ?? "");
+  c.header("ETag", result.etag);
+  await auditRequest(c, "bin.history_pin_updated", c.req.param("id"));
+  return c.json(result);
 });
 
 app.get("/:id/versions/:version", requireAccess("history:read"), checkBinMutationAccess, async (c) => {
@@ -302,50 +374,69 @@ const batchOperationSchema = z.object({
       tags: z.array(z.string().trim().min(1).max(32)).max(20).optional(),
     })
     .optional(),
+}).superRefine((data, ctx) => {
+  if (data.operation === "set_visibility" && !data.payload?.visibility) {
+    ctx.addIssue({ code: "custom", path: ["payload", "visibility"], message: "visibility_required" });
+  }
+  if ((data.operation === "add_tags" || data.operation === "remove_tags") && (!data.payload?.tags || data.payload.tags.length === 0)) {
+    ctx.addIssue({ code: "custom", path: ["payload", "tags"], message: "tags_required" });
+  }
 });
 
+const saveAsTemplateSchema = z.object({
+  name: z.string().trim().min(1).max(160).optional(),
+  description: z.string().max(1000).optional(),
+}).strict();
+
+const publishBodySchema = z.object({
+  version: z.number().int().positive().optional(),
+}).strict();
+
+const rollbackBodySchema = z.object({
+  version: z.number().int().positive(),
+}).strict();
+
 app.post("/batch", async (c) => {
-  // Bound and parse before any authentication work: an unauthenticated caller
-  // must not be able to spend Worker CPU on an arbitrarily large JSON.parse.
-  const parsed = batchOperationSchema.safeParse(await parseBoundedBody(c, BINS_META_LIMIT));
+  // 先有界读取请求体判断所需 scope（超 64 KiB 在解析前流式拦截返 413），认证/限流失败直接返回中间件响应
+  const rawBody = await parseBoundedBody<Record<string, unknown>>(c, BINS_META_LIMIT);
+  const requiredScope = rawBody && typeof rawBody === "object" && rawBody.operation === "trash" ? "bin:delete" : "bin:update";
+
+  const authMiddleware = requireAccess(requiredScope);
+  let authed = false;
+  const authResponse = await authMiddleware(c, async () => {
+    authed = true;
+  });
+  if (!authed) return authResponse ?? c.json({ error: "unauthorized" }, 401);
+
+  const parsed = batchOperationSchema.safeParse(rawBody);
   if (!parsed.success) {
     return c.json({ error: "validation_failed", issues: parsed.error.issues }, 422);
   }
 
   const { operation, items, payload } = parsed.data;
-  const requiredScope = operation === "trash" ? "bin:delete" : "bin:update";
-
-  // Check auth scope
-  const authMiddleware = requireAccess(requiredScope);
-  let authed = false;
-  await authMiddleware(c, async () => {
-    authed = true;
-  });
-  if (!authed) return c.res;
-
   const key = c.get("apiKey");
   const results: Array<{ id: string; status: "updated" | "etag_conflict" | "not_found" | "locked" | "forbidden" | "error" }> = [];
 
   for (const item of items) {
     try {
-      const current = await getBin(c.env, item.id);
+      // 仅读取轻量元数据检查权限/锁/ETag，避免在调用 updateBinMetadata 前重复读取完整 JSON 正文
+      const current = await getBinMetadata(c.env, item.id);
       if (!current) {
         results.push({ id: item.id, status: "not_found" });
         continue;
       }
 
-      if (key && !checkResourceAccess(key, { type: "bin", id: current.meta.id, collectionId: current.meta.collectionId })) {
+      if (key && !checkResourceAccess(key, { type: "bin", id: current.value.id, collectionId: current.value.collectionId })) {
         results.push({ id: item.id, status: "forbidden" });
         continue;
       }
 
-      if (current.meta.locked) {
+      if (current.value.locked) {
         results.push({ id: item.id, status: "locked" });
         continue;
       }
 
-      const match = current.etag === item.etag || `"${current.etag}"` === item.etag || current.etag === `"${item.etag}"`;
-      if (!match) {
+      if (normalizeEtag(current.etag) !== normalizeEtag(item.etag)) {
         results.push({ id: item.id, status: "etag_conflict" });
         continue;
       }
@@ -353,7 +444,7 @@ app.post("/batch", async (c) => {
       if (operation === "trash") {
         const deleted = await deleteBin(c.env, item.id, item.etag);
         if (deleted) {
-          await auditRequest(c, "bin.deleted", item.id);
+          if (!deleted.alreadyDeleted) await auditRequest(c, "bin.deleted", item.id);
           results.push({ id: item.id, status: "updated" });
         } else {
           results.push({ id: item.id, status: "error" });
@@ -364,20 +455,22 @@ app.post("/batch", async (c) => {
       let metaPatch: Parameters<typeof updateBinMetadata>[2] = {};
       if (operation === "move_collection") {
         const targetCollectionId = payload?.collectionId ?? null;
-        if (key && targetCollectionId && !checkResourceAccess(key, { type: "collection", id: targetCollectionId })) {
-          results.push({ id: item.id, status: "forbidden" });
-          continue;
+        if (key && key.resourceAccess?.mode === "restricted") {
+          if (!targetCollectionId || !checkResourceAccess(key, { type: "collection", id: targetCollectionId })) {
+            results.push({ id: item.id, status: "forbidden" });
+            continue;
+          }
         }
         metaPatch.collectionId = targetCollectionId;
       } else if (operation === "set_visibility") {
-        metaPatch.visibility = payload?.visibility ?? "private";
+        metaPatch.visibility = payload!.visibility!;
       } else if (operation === "add_tags") {
-        const existing = new Set(current.meta.tags || []);
-        for (const t of payload?.tags || []) existing.add(t);
+        const existing = new Set(current.value.tags || []);
+        for (const t of payload!.tags!) existing.add(t);
         metaPatch.tags = Array.from(existing);
       } else if (operation === "remove_tags") {
-        const toRemove = new Set(payload?.tags || []);
-        metaPatch.tags = (current.meta.tags || []).filter((t) => !toRemove.has(t));
+        const toRemove = new Set(payload!.tags!);
+        metaPatch.tags = (current.value.tags || []).filter((t) => !toRemove.has(t));
       } else if (operation === "set_favorite") {
         metaPatch.favorite = true;
       } else if (operation === "unset_favorite") {
@@ -398,7 +491,7 @@ app.post("/batch", async (c) => {
     } catch (err: any) {
       if (err.message === "etag_conflict") results.push({ id: item.id, status: "etag_conflict" });
       else if (err.message === "not_found") results.push({ id: item.id, status: "not_found" });
-      else if (err.message === "locked") results.push({ id: item.id, status: "locked" });
+      else if (err.message === "bin_locked") results.push({ id: item.id, status: "locked" });
       else results.push({ id: item.id, status: "error" });
     }
   }
@@ -418,33 +511,28 @@ app.post("/:id/save-as-template", managementSession, checkBinMutationAccess, asy
   const current = await getBin(c.env, id);
   if (!current) return c.json({ error: "not_found" }, 404);
 
-  if (current.etag !== ifMatch && `"${current.etag}"` !== ifMatch && current.etag !== `"${ifMatch}"`) {
+  if (normalizeEtag(current.etag) !== normalizeEtag(ifMatch)) {
     return c.json({ error: "etag_conflict" }, 412);
   }
 
-  const body = (await parseBoundedBody<any>(c, BINS_META_LIMIT)) || {};
-  const name = body.name?.trim() || `${current.meta.name} 模板`;
-  const description = body.description !== undefined ? body.description.trim() : (current.meta.description || "");
+  const rawBody = await parseBoundedBody(c, BINS_META_LIMIT);
+  const parsed = saveAsTemplateSchema.safeParse(rawBody === null ? {} : rawBody);
+  if (!parsed.success) return c.json({ error: "validation_failed", issues: parsed.error.issues }, 422);
+  const name = parsed.data.name || `${current.meta.name} 模板`.slice(0, 160);
+  const description = parsed.data.description !== undefined ? parsed.data.description.trim() : (current.meta.description || "");
 
-  try {
-    const template = await createTemplate(c.env, {
-      name,
-      description,
-      tags: Array.isArray(current.meta.tags) ? [...current.meta.tags] : [],
-      value: current.value,
-      schemaId: current.meta.schemaId,
-      // Inherit the source Bin's pinned revision, never the schema's latest.
-      schemaRevision: current.meta.schemaRevision,
-    });
-    c.header("ETag", template.etag);
-    await auditRequest(c, "template.created", template.meta.id);
-    return c.json(template, 201);
-  } catch (error: any) {
-    if (error instanceof SchemaError || error.message?.startsWith("schema_")) {
-      return c.json({ error: error.message }, 422);
-    }
-    throw error;
-  }
+  const template = await createTemplate(c.env, {
+    name,
+    description,
+    tags: Array.isArray(current.meta.tags) ? [...current.meta.tags] : [],
+    value: current.value,
+    schemaId: current.meta.schemaId,
+    // Inherit the source Bin's pinned revision, never the schema's latest.
+    schemaRevision: current.meta.schemaRevision,
+  });
+  c.header("ETag", template.etag);
+  await auditRequest(c, "template.created", template.meta.id);
+  return c.json(template, 201);
 });
 
 app.post("/:id/publish", requireAccess("bin:update"), checkBinMutationAccess, async (c) => {
@@ -452,11 +540,12 @@ app.post("/:id/publish", requireAccess("bin:update"), checkBinMutationAccess, as
   if (!ifMatch?.trim()) return c.json({ error: "precondition_required" }, 428);
 
   const id = c.req.param("id");
-  const body = (await parseBoundedBody<any>(c, BINS_META_LIMIT)) || {};
-  const version = typeof body.version === "number" ? body.version : undefined;
+  const rawBody = await parseBoundedBody(c, BINS_META_LIMIT);
+  const parsed = publishBodySchema.safeParse(rawBody === null ? {} : rawBody);
+  if (!parsed.success) return c.json({ error: "invalid_version", issues: parsed.error.issues }, 422);
 
   try {
-    const updated = await publishBinVersion(c.env, id, version, ifMatch);
+    const updated = await publishBinVersion(c.env, id, parsed.data.version, ifMatch);
     if (!updated) return c.json({ error: "not_found" }, 404);
 
     c.header("ETag", updated.etag);
@@ -464,9 +553,7 @@ app.post("/:id/publish", requireAccess("bin:update"), checkBinMutationAccess, as
     await auditRequest(c, "bin.metadata_updated", updated.meta.id);
     return c.json(updated);
   } catch (err: any) {
-    if (err.message === "etag_conflict") return c.json({ error: "etag_conflict" }, 412);
     if (err.message === "invalid_version" || err.message === "version_not_found") return c.json({ error: err.message }, 422);
-    if (err instanceof SchemaError || err.message?.startsWith("schema_")) return c.json({ error: err.message }, 422);
     throw err;
   }
 });
@@ -476,12 +563,12 @@ app.post("/:id/rollback", requireAccess("bin:update"), checkBinMutationAccess, a
   if (!ifMatch?.trim()) return c.json({ error: "precondition_required" }, 428);
 
   const id = c.req.param("id");
-  const body = (await parseBoundedBody<any>(c, BINS_META_LIMIT)) || {};
-  const version = typeof body.version === "number" ? body.version : undefined;
-  if (!version) return c.json({ error: "invalid_version" }, 422);
+  const rawBody = await parseBoundedBody(c, BINS_META_LIMIT);
+  const parsed = rollbackBodySchema.safeParse(rawBody);
+  if (!parsed.success) return c.json({ error: "invalid_version", issues: parsed.error.issues }, 422);
 
   try {
-    const updated = await publishBinVersion(c.env, id, version, ifMatch);
+    const updated = await publishBinVersion(c.env, id, parsed.data.version, ifMatch);
     if (!updated) return c.json({ error: "not_found" }, 404);
 
     c.header("ETag", updated.etag);
@@ -489,9 +576,7 @@ app.post("/:id/rollback", requireAccess("bin:update"), checkBinMutationAccess, a
     await auditRequest(c, "bin.metadata_updated", updated.meta.id);
     return c.json(updated);
   } catch (err: any) {
-    if (err.message === "etag_conflict") return c.json({ error: "etag_conflict" }, 412);
     if (err.message === "invalid_version" || err.message === "version_not_found") return c.json({ error: err.message }, 422);
-    if (err instanceof SchemaError || err.message?.startsWith("schema_")) return c.json({ error: err.message }, 422);
     throw err;
   }
 });
@@ -505,7 +590,8 @@ app.get("/:id/published", readCurrent, async (c) => {
   if (!published) return c.json({ error: "published_version_missing" }, 404);
 
   const format = detectFormat(c.req.url, c.req.header("Accept"));
-  c.header("ETag", record.etag);
+  c.header("ETag", representationEtag(record.etag, format));
+  c.header("Vary", "Accept");
   c.header("X-JSONBin-Version", String(record.meta.publishedVersion));
   if (format !== "json") {
     c.header("Content-Type", formatContentType(format));
@@ -546,7 +632,7 @@ app.post("/:id/clone", requireAccess(["bin:read", "bin:create"]), checkBinMutati
   // before any R2 write: no permission failure may leave a new Bin behind.
   const source = await getBin(c.env, id);
   if (!source) return c.json({ error: "not_found" }, 404);
-  if (source.etag !== ifMatch && `"${source.etag}"` !== ifMatch && source.etag !== `"${ifMatch}"`) {
+  if (normalizeEtag(source.etag) !== normalizeEtag(ifMatch)) {
     return c.json({ error: "etag_conflict" }, 412);
   }
   if (key && key.resourceAccess?.mode === "restricted") {
@@ -565,10 +651,6 @@ app.post("/:id/clone", requireAccess(["bin:read", "bin:create"]), checkBinMutati
     return c.json(cloned, 201);
   } catch (error: any) {
     if (error.message === "not_found") return c.json({ error: "not_found" }, 404);
-    if (error.message === "etag_conflict") return c.json({ error: "etag_conflict" }, 412);
-    if (error instanceof SchemaError || error.message?.startsWith("schema_")) {
-      return c.json({ error: error.message }, 422);
-    }
     throw error;
   }
 });
@@ -608,7 +690,8 @@ app.get("/:id", readCurrent, async (c) => {
   if (!record) return c.json({ error: "not_found" }, 404);
 
   const format = detectFormat(c.req.url, c.req.header("Accept"));
-  c.header("ETag", record.etag);
+  c.header("ETag", representationEtag(record.etag, format));
+  c.header("Vary", "Accept");
   c.header("X-JSONBin-Version", String(record.meta.currentVersion));
   if (format !== "json") {
     c.header("Content-Type", formatContentType(format));
@@ -649,11 +732,12 @@ app.patch("/:id", requireAccess("bin:update"), checkBinMutationAccess, async (c)
 
     const record = await transformBin(c.env, c.req.param("id"), transformFn, etag);
     if (!record) return c.json({ error: "not_found" }, 404);
+    const { unchanged, ...body } = record;
 
-    c.header("ETag", record.etag);
-    c.header("X-JSONBin-Version", String(record.meta.currentVersion));
-    await auditRequest(c, "bin.updated", record.meta.id);
-    return c.json(record);
+    c.header("ETag", body.etag);
+    c.header("X-JSONBin-Version", String(body.meta.currentVersion));
+    if (!unchanged) await auditRequest(c, "bin.updated", body.meta.id);
+    return c.json(body);
   } catch (error: any) {
     if (error instanceof JsonPatchError) {
       return c.json(
@@ -681,10 +765,11 @@ app.on("PUT", ["/:id/value", "/:id/value/*"], requireAccess("bin:update"), check
   const path = valuePath(c.req.url);
   const record = await transformBin(c.env, c.req.param("id"), value => writeValue(value, path, parsed.data.value), etag);
   if (!record) return c.json({ error: "not_found" }, 404);
-  c.header("ETag", record.etag);
-  c.header("X-JSONBin-Version", String(record.meta.currentVersion));
-  await auditRequest(c, "bin.updated", record.meta.id);
-    return c.json(record);
+  const { unchanged, ...body } = record;
+  c.header("ETag", body.etag);
+  c.header("X-JSONBin-Version", String(body.meta.currentVersion));
+  if (!unchanged) await auditRequest(c, "bin.updated", body.meta.id);
+  return c.json(body);
 });
 
 app.put("/:id", requireAccess("bin:update"), checkBinMutationAccess, async (c) => {
@@ -718,11 +803,12 @@ app.put("/:id", requireAccess("bin:update"), checkBinMutationAccess, async (c) =
     );
 
     if (!record) return c.json({ error: "not_found" }, 404);
+    const { unchanged, ...body } = record;
 
-    c.header("ETag", record.etag);
-    c.header("X-JSONBin-Version", String(record.meta.currentVersion));
-    await auditRequest(c, "bin.updated", record.meta.id);
-    return c.json(record);
+    c.header("ETag", body.etag);
+    c.header("X-JSONBin-Version", String(body.meta.currentVersion));
+    if (!unchanged) await auditRequest(c, "bin.updated", body.meta.id);
+    return c.json(body);
   } catch (error) {
     if (error instanceof Error && error.message === "bin_locked") {
       return c.json({ error: "bin_locked" }, 423);
@@ -739,7 +825,9 @@ app.put("/:id", requireAccess("bin:update"), checkBinMutationAccess, async (c) =
 app.delete("/:id", requireAccess("bin:delete"), checkBinMutationAccess, async (c) => {
   const deleted = await deleteBin(c.env, c.req.param("id"), c.req.header("If-Match") ?? c.get("authorizedBinEtag"));
   if (!deleted) return c.json({ error: "not_found" }, 404);
-  await auditRequest(c, "bin.deleted", c.req.param("id"));
+  if (!deleted.alreadyDeleted) {
+    await auditRequest(c, "bin.deleted", c.req.param("id"));
+  }
   return c.json({ ok: true });
 });
 
@@ -753,8 +841,9 @@ app.patch("/:id/meta", requireAccess("bin:update"), checkBinMutationAccess, asyn
   if (!c.req.header("If-Match")?.trim()) return c.json({ error: "precondition_required" }, 428);
 
   const key = c.get("apiKey");
-  if (key && key.resourceAccess?.mode === "restricted" && parsed.data.collectionId) {
-    if (!checkResourceAccess(key, { type: "collection", id: parsed.data.collectionId })) {
+  if (key && key.resourceAccess?.mode === "restricted" && parsed.data.collectionId !== undefined) {
+    // 与 POST / 及 POST /:id/clone 一致，禁止受限 Key 将 Bin 移出授权集合（含置为 null）
+    if (!parsed.data.collectionId || !checkResourceAccess(key, { type: "collection", id: parsed.data.collectionId })) {
       return c.json({ error: "resource_forbidden" }, 403);
     }
   }
@@ -774,10 +863,11 @@ app.patch("/:id/meta", requireAccess("bin:update"), checkBinMutationAccess, asyn
 });
 
 const readCurrentBySlug: MiddlewareHandler<{ Bindings: Env; Variables: Variables }> = async (c, next) => {
+  const slug = stripFormatExtension(c.req.param("slug")!);
   // Slug and ID reads authorize the same canonical snapshot: a restricted key
   // must never widen its resource scope by switching to the /b/:slug entry.
   const load = async (): Promise<void> => {
-    const record = await getBinBySlug(c.env, c.req.param("slug")!);
+    const record = await getBinBySlug(c.env, slug);
     c.set("bin", record);
     if (!record) {
       await next();
@@ -805,13 +895,15 @@ const readCurrentBySlug: MiddlewareHandler<{ Bindings: Env; Variables: Variables
   // must not become a free R2 lookup and bypass the anonymous quota.
   const limited = await limitAnonymousRequest(c.env, c.req.raw);
   if (limited) return limited;
-  const record = await getBinBySlug(c.env, c.req.param("slug")!);
+  const record = await getBinBySlug(c.env, slug);
   c.set("bin", record);
   if (record?.meta.visibility === "public") return next();
   return requireAccess("bin:read")(c, next);
 };
 
 export const slugApp = new Hono<{ Bindings: Env; Variables: Variables }>();
+// 挂载与 binRoutes 一致的错误映射，防止 invalid_slug / path_not_found / invalid_path 穿透为 500
+slugApp.onError(handleBinError);
 slugApp.use("*", async (c, next) => { c.header("Cache-Control", "no-store"); await next(); });
 slugApp.use("*", conditionalGet);
 slugApp.get("/:slug/published", readCurrentBySlug, async (c) => {
@@ -823,7 +915,8 @@ slugApp.get("/:slug/published", readCurrentBySlug, async (c) => {
   if (!published) return c.json({ error: "published_version_missing" }, 404);
 
   const format = detectFormat(c.req.url, c.req.header("Accept"));
-  c.header("ETag", record.etag);
+  c.header("ETag", representationEtag(record.etag, format));
+  c.header("Vary", "Accept");
   c.header("X-JSONBin-Version", String(record.meta.publishedVersion));
   if (format !== "json") {
     c.header("Content-Type", formatContentType(format));
@@ -841,7 +934,8 @@ slugApp.get("/:slug", readCurrentBySlug, async (c) => {
   if (!record) return c.json({ error: "not_found" }, 404);
 
   const format = detectFormat(c.req.url, c.req.header("Accept"));
-  c.header("ETag", record.etag);
+  c.header("ETag", representationEtag(record.etag, format));
+  c.header("Vary", "Accept");
   c.header("X-JSONBin-Version", String(record.meta.currentVersion));
   if (format !== "json") {
     c.header("Content-Type", formatContentType(format));

@@ -49,24 +49,29 @@ export async function hmacSign(secret: string, value: string) {
   return base64UrlEncode(signature);
 }
 
-export async function timingSafeEqualBase64Url(a: string, b: string) {
-  const left = base64UrlDecode(a);
-  const right = base64UrlDecode(b);
+function constantTimeBytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   if (left.length !== right.length) return false;
-
+  // 优先使用 Cloudflare Workers / Node 原生 timingSafeEqual，兼容回退常量时间 XOR
+  const subtle = crypto.subtle as SubtleCrypto & { timingSafeEqual?: (a: ArrayBufferView, b: ArrayBufferView) => boolean };
+  if (typeof subtle.timingSafeEqual === "function") {
+    return subtle.timingSafeEqual(left, right);
+  }
   let diff = 0;
   for (let index = 0; index < left.length; index += 1) {
     diff |= left[index] ^ right[index];
   }
-
   return diff === 0;
+}
+
+export async function timingSafeEqualBase64Url(a: string, b: string) {
+  const left = base64UrlDecode(a);
+  const right = base64UrlDecode(b);
+  return constantTimeBytesEqual(left, right);
 }
 
 /** Compare fixed-size digests without short-circuiting on credential bytes. */
 export async function timingSafeEqualText(a: string, b: string) {
   const [left, right] = await Promise.all([a, b].map(async value =>
     new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)))));
-  let diff = 0;
-  for (let index = 0; index < left.length; index++) diff |= left[index] ^ right[index];
-  return diff === 0;
+  return constantTimeBytesEqual(left, right);
 }

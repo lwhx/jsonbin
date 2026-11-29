@@ -1,20 +1,26 @@
 #!/usr/bin/env node
 /**
- * Official JSONBin Model Context Protocol (MCP) Server.
- * Exposes JSONBin operations to AI coding agents (Hermes, Claude Desktop, Cursor, Codex).
- * Operates strictly over the standard JSONBin HTTP API via @jsonbin/client.
+ * JSONBin 官方独立 Model Context Protocol (MCP) Server。
+ * 通过标准 JSONBin HTTP API（@jsonbin/client）向 AI 编程代理暴露受控工具能力。
  */
 
-declare const process: any;
-
-import { JsonBinClient, JsonBinError } from "../sdk/typescript/dist/index.js";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  JsonBinClient,
+  JsonBinError,
+  ValidationError,
+  type JsonPatchOperation,
+} from "../sdk/typescript/dist/index.js";
 import pkg from "../package.json" with { type: "json" };
 
 const SERVER_NAME = "jsonbin-mcp";
 const SERVER_VERSION = pkg.version;
-/** Protocol revisions this server understands; initialize echoes a supported request. */
+/** 本服务支持的协议版本；initialize 将回显受支持的请求版本。 */
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function getClient() {
   const url = process.env.JSONBIN_URL || "http://localhost:8787";
@@ -25,14 +31,84 @@ function getClient() {
   });
 }
 
+/** 构造统一的参数校验失败异常（映射到 MCP 稳定错误码 validation_failed）。 */
+function validationError(field: string, message: string): ValidationError {
+  return new ValidationError("validation_failed", {
+    error: "validation_failed",
+    issues: [{ path: [field], message }],
+  });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function assertUuid(value: unknown, field = "id"): string {
+  if (typeof value !== "string" || !UUID_PATTERN.test(value)) {
+    throw validationError(field, `${field} must be a valid UUID`);
+  }
+  return value;
+}
+
+function assertIdOrSlug(value: unknown, field = "idOrSlug"): string {
+  if (typeof value !== "string") {
+    throw validationError(field, `${field} must be a non-empty string`);
+  }
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("..") ||
+    trimmed.includes("?") ||
+    trimmed.includes("#") ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    throw validationError(field, `${field} contains invalid characters`);
+  }
+  return trimmed;
+}
+
+function assertNonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw validationError(field, `${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function assertOptionalString(value: unknown, field: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw validationError(field, `${field} must be a string`);
+  }
+  return value;
+}
+
+function assertOptionalBoolean(value: unknown, field: string): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw validationError(field, `${field} must be a boolean`);
+  }
+  return value;
+}
+
+function assertPositiveInteger(value: unknown, field: string, max?: number): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw validationError(field, `${field} must be a positive integer`);
+  }
+  if (max !== undefined && value > max) {
+    throw validationError(field, `${field} must be <= ${max}`);
+  }
+  return value;
+}
+
 /**
- * Project a JsonBinError onto the stable MCP error vocabulary shared with the
- * remote MCP transport. Known API codes pass through; auth/limit codes are
- * normalized; the rest map by status.
+ * 将错误映射为与 Worker 远端 MCP 传输层一致的稳定错误词表。
+ * 非 JsonBinError 异常统一返回 server_error，避免泄露内部实现细节。
  */
 export function normalizeErrorPayload(err: unknown): Record<string, unknown> {
   if (!(err instanceof JsonBinError)) {
-    return { error: "operation_failed", message: (err as any)?.message || "Unknown error" };
+    return { error: "server_error", message: "Operation failed" };
   }
   const codeAliases: Record<string, string> = {
     unauthorized: "authentication_failed",
@@ -51,7 +127,7 @@ export function normalizeErrorPayload(err: unknown): Record<string, unknown> {
     428: "precondition_required",
     429: "rate_limited",
   };
-  const body = err.data && typeof err.data === "object" ? (err.data as Record<string, unknown>) : {};
+  const body = isPlainObject(err.data) ? err.data : {};
   const raw = typeof body.error === "string" ? body.error : "";
   const code = codeAliases[raw] || raw || statusCodes[err.statusCode] || "server_error";
 
@@ -61,7 +137,7 @@ export function normalizeErrorPayload(err: unknown): Record<string, unknown> {
   return payload;
 }
 
-type ToolHandler = (args: any) => Promise<any>;
+type ToolHandler = (args: Record<string, unknown>) => Promise<unknown>;
 
 const tools: Record<
   string,
@@ -87,11 +163,39 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      const input: Record<string, unknown> = { name: args.name, value: args.value };
-      for (const field of ["slug", "description", "tags", "visibility", "collectionId"] as const) {
-        if (args[field] !== undefined) input[field] = args[field];
+      const name = assertNonEmptyString(args.name, "name");
+      if (args.value === undefined) {
+        throw validationError("value", "value is required");
       }
-      return await getClient().bins.create(input as any);
+      const input: {
+        name: string;
+        value: unknown;
+        slug?: string;
+        description?: string;
+        tags?: string[];
+        visibility?: "private" | "public";
+        collectionId?: string;
+      } = { name, value: args.value };
+
+      if (args.slug !== undefined) input.slug = assertIdOrSlug(args.slug, "slug");
+      if (args.description !== undefined) input.description = assertOptionalString(args.description, "description");
+      if (args.tags !== undefined) {
+        if (!Array.isArray(args.tags) || !args.tags.every((item) => typeof item === "string")) {
+          throw validationError("tags", "tags must be an array of strings");
+        }
+        input.tags = args.tags;
+      }
+      if (args.visibility !== undefined) {
+        if (args.visibility !== "private" && args.visibility !== "public") {
+          throw validationError("visibility", "visibility must be 'private' or 'public'");
+        }
+        input.visibility = args.visibility;
+      }
+      if (args.collectionId !== undefined) {
+        input.collectionId = assertUuid(args.collectionId, "collectionId");
+      }
+
+      return await getClient().bins.create(input);
     },
   },
 
@@ -106,7 +210,10 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      const res = await getClient().bins.list(args);
+      const tag = assertOptionalString(args.tag, "tag");
+      const favorite = assertOptionalBoolean(args.favorite, "favorite");
+      const pinned = assertOptionalBoolean(args.pinned, "pinned");
+      const res = await getClient().bins.list({ tag, favorite, pinned });
       return {
         total: res.total,
         bins: res.items.map((b) => ({
@@ -133,7 +240,8 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      const res = await getClient().bins.get(args.idOrSlug);
+      const idOrSlug = assertIdOrSlug(args.idOrSlug, "idOrSlug");
+      const res = await getClient().bins.get(idOrSlug);
       if ("modified" in res && res.modified === false) {
         return { modified: false, etag: res.etag };
       }
@@ -151,7 +259,8 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().bins.getPublished(args.idOrSlug);
+      const idOrSlug = assertIdOrSlug(args.idOrSlug, "idOrSlug");
+      return await getClient().bins.getPublished(idOrSlug);
     },
   },
 
@@ -166,7 +275,9 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().search.metadata(args.query, { type: "bin", limit: args.limit });
+      const query = assertNonEmptyString(args.query, "query");
+      const limit = args.limit !== undefined ? assertPositiveInteger(args.limit, "limit", 50) : undefined;
+      return await getClient().search.metadata(query, { type: "bin", limit });
     },
   },
 
@@ -180,7 +291,8 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().bins.listVersions(args.id);
+      const id = assertUuid(args.id, "id");
+      return await getClient().bins.listVersions(id);
     },
   },
 
@@ -195,7 +307,9 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().bins.getVersion(args.id, args.version);
+      const id = assertUuid(args.id, "id");
+      const version = assertPositiveInteger(args.version, "version");
+      return await getClient().bins.getVersion(id, version);
     },
   },
 
@@ -210,7 +324,15 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().search.content(args.query, args.mode);
+      const query = assertNonEmptyString(args.query, "query");
+      let mode: "keys" | "all" | undefined;
+      if (args.mode !== undefined) {
+        if (args.mode !== "keys" && args.mode !== "all") {
+          throw validationError("mode", "mode must be 'keys' or 'all'");
+        }
+        mode = args.mode;
+      }
+      return await getClient().search.content(query, mode);
     },
   },
 
@@ -227,10 +349,13 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().bins.update(args.id, args.value, {
-        etag: args.etag,
-        message: args.message,
-      });
+      const id = assertUuid(args.id, "id");
+      if (args.value === undefined) {
+        throw validationError("value", "value is required");
+      }
+      const etag = assertNonEmptyString(args.etag, "etag");
+      const message = assertOptionalString(args.message, "message");
+      return await getClient().bins.update(id, args.value, { etag, message });
     },
   },
 
@@ -246,7 +371,12 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().bins.mergePatch(args.id, args.patch, { etag: args.etag });
+      const id = assertUuid(args.id, "id");
+      if (args.patch === undefined) {
+        throw validationError("patch", "patch is required");
+      }
+      const etag = assertNonEmptyString(args.etag, "etag");
+      return await getClient().bins.mergePatch(id, args.patch, { etag });
     },
   },
 
@@ -275,7 +405,12 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().bins.jsonPatch(args.id, args.operations, { etag: args.etag });
+      const id = assertUuid(args.id, "id");
+      if (!Array.isArray(args.operations)) {
+        throw validationError("operations", "operations must be an array");
+      }
+      const etag = assertNonEmptyString(args.etag, "etag");
+      return await getClient().bins.jsonPatch(id, args.operations as JsonPatchOperation[], { etag });
     },
   },
 
@@ -291,7 +426,10 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().bins.publish(args.id, { version: args.version, etag: args.etag });
+      const id = assertUuid(args.id, "id");
+      const etag = assertNonEmptyString(args.etag, "etag");
+      const version = args.version !== undefined ? assertPositiveInteger(args.version, "version") : undefined;
+      return await getClient().bins.publish(id, { version, etag });
     },
   },
 
@@ -307,7 +445,10 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().bins.rollback(args.id, { version: args.version, etag: args.etag });
+      const id = assertUuid(args.id, "id");
+      const version = assertPositiveInteger(args.version, "version");
+      const etag = assertNonEmptyString(args.etag, "etag");
+      return await getClient().bins.rollback(id, { version, etag });
     },
   },
 
@@ -322,41 +463,42 @@ const tools: Record<
       },
     },
     handler: async (args) => {
-      return await getClient().bins.clone(args.id, { etag: args.etag });
+      const id = assertUuid(args.id, "id");
+      const etag = assertNonEmptyString(args.etag, "etag");
+      return await getClient().bins.clone(id, { etag });
     },
   },
 };
 
-export type JsonRpcMessage = { jsonrpc: "2.0"; id: any; result?: unknown; error?: unknown } | null;
+export type JsonRpcId = string | number | null;
+export type JsonRpcMessage = { jsonrpc: "2.0"; id: JsonRpcId; result?: unknown; error?: unknown } | null;
 
-/** JSON-RPC 2.0 request ids are strings, numbers or null — nothing else. */
-function isRequestId(id: any): boolean {
+/** JSON-RPC 2.0 请求 id 只能是 string、number 或 null。 */
+function isRequestId(id: unknown): id is JsonRpcId {
   return typeof id === "string" || typeof id === "number" || id === null;
 }
 
-function invalidRequest(id: any, detail?: string): NonNullable<JsonRpcMessage> {
+function invalidRequest(id: JsonRpcId, detail?: string): NonNullable<JsonRpcMessage> {
   return { jsonrpc: "2.0", id, error: { code: -32600, message: detail ? `Invalid Request: ${detail}` : "Invalid Request" } };
 }
 
 /**
- * Handle one JSON-RPC 2.0 message with strict envelope validation: a wrong
- * jsonrpc version or a non-scalar id is an Invalid Request, never executed.
- * Only a structurally VALID message without an id counts as a notification
- * (no response, per the JSON-RPC 2.0 and MCP specifications). Mirrored in
- * src/worker/routes/mcp.ts for the Streamable HTTP transport.
+ * 处理单条 JSON-RPC 2.0 消息并执行严格信封校验：
+ * 错误的 jsonrpc 版本或非标量 id 一律返回 Invalid Request，绝不执行。
+ * 仅结构合法且缺少 id 的消息视为通知（按规范不返回响应）。
  */
-export async function dispatchMessage(msg: any): Promise<JsonRpcMessage> {
-  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return invalidRequest(null, "not a message object");
-  const { jsonrpc, id, method } = msg as Record<string, unknown>;
+export async function dispatchMessage(msg: unknown): Promise<JsonRpcMessage> {
+  if (!isPlainObject(msg)) return invalidRequest(null, "not a message object");
+  const { jsonrpc, id, method, params } = msg;
 
-  if (jsonrpc !== "2.0") return invalidRequest(isRequestId(id) ? id : null, "jsonrpc must be exactly \"2.0\"");
+  if (jsonrpc !== "2.0") return invalidRequest(isRequestId(id) ? id : null, 'jsonrpc must be exactly "2.0"');
   if (id !== undefined && !isRequestId(id)) return invalidRequest(null, "id must be a string, number or null");
   if (typeof method !== "string" || !method) return invalidRequest(id === undefined ? null : id, "method must be a non-empty string");
-  // A valid envelope without an id is a notification: never answer it.
+  // 结构合法且无 id 的消息是通知：按 JSON-RPC 2.0 / MCP 规范静默忽略。
   if (id === undefined) return null;
 
-  if (msg.method === "initialize") {
-    const requested = msg.params?.protocolVersion;
+  if (method === "initialize") {
+    const requested = isPlainObject(params) ? params.protocolVersion : undefined;
     const protocolVersion =
       typeof requested === "string" && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
         ? requested
@@ -372,7 +514,7 @@ export async function dispatchMessage(msg: any): Promise<JsonRpcMessage> {
     };
   }
 
-  if (msg.method === "tools/list") {
+  if (method === "tools/list") {
     const toolList = Object.entries(tools).map(([name, def]) => ({
       name,
       description: def.description,
@@ -385,12 +527,18 @@ export async function dispatchMessage(msg: any): Promise<JsonRpcMessage> {
     };
   }
 
-  if (msg.method === "tools/call") {
-    const toolName = msg.params?.name;
-    const toolArgs = msg.params?.arguments || {};
-    const tool = tools[toolName];
-
-    if (!tool) {
+  if (method === "tools/call") {
+    if (!isPlainObject(params)) return invalidRequest(id, "params must be an object");
+    const toolName = params.name;
+    const toolArgs = params.arguments === undefined ? {} : params.arguments;
+    if (typeof toolName !== "string" || !toolName) {
+      return invalidRequest(id, "params.name must be a tool name");
+    }
+    if (!isPlainObject(toolArgs)) {
+      return invalidRequest(id, "params.arguments must be an object");
+    }
+    // 仅查找 tools 自有属性，避免原型链方法（如 toString/constructor）被命中。
+    if (!Object.hasOwn(tools, toolName)) {
       return {
         jsonrpc: "2.0",
         id,
@@ -401,6 +549,7 @@ export async function dispatchMessage(msg: any): Promise<JsonRpcMessage> {
       };
     }
 
+    const tool = tools[toolName];
     try {
       const output = await tool.handler(toolArgs);
       return {
@@ -410,7 +559,7 @@ export async function dispatchMessage(msg: any): Promise<JsonRpcMessage> {
           content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
         },
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       return {
         jsonrpc: "2.0",
         id,
@@ -422,7 +571,7 @@ export async function dispatchMessage(msg: any): Promise<JsonRpcMessage> {
     }
   }
 
-  if (msg.method === "ping") {
+  if (method === "ping") {
     return { jsonrpc: "2.0", id, result: {} };
   }
 
@@ -433,74 +582,149 @@ export async function dispatchMessage(msg: any): Promise<JsonRpcMessage> {
   };
 }
 
-/** A stdio line or batch can never legitimately exceed these budgets. */
+/** 单行与批量请求上限，防止内存无限增长。 */
 const MAX_LINE_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH_ITEMS = 100;
 
+async function handleRawLine(
+  line: string,
+  writeOut: (obj: unknown) => void,
+  maxLineBytes: number,
+): Promise<void> {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  if (Buffer.byteLength(line, "utf8") > maxLineBytes) {
+    writeOut({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: line exceeds ${maxLineBytes} bytes` } });
+    return;
+  }
+
+  let msg: unknown;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch {
+    writeOut({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+    return;
+  }
+
+  if (Array.isArray(msg)) {
+    if (msg.length === 0) {
+      writeOut(invalidRequest(null, "empty batch"));
+      return;
+    }
+    if (msg.length > MAX_BATCH_ITEMS) {
+      writeOut(invalidRequest(null, `batch exceeds ${MAX_BATCH_ITEMS} items`));
+      return;
+    }
+    const responses = (await Promise.all(msg.map((item) => dispatchMessage(item)))).filter(
+      (item): item is NonNullable<JsonRpcMessage> => item !== null,
+    );
+    if (responses.length > 0) {
+      writeOut(responses.length === 1 && msg.length === 1 ? responses[0] : responses);
+    }
+    return;
+  }
+
+  // 通知不返回任何响应。
+  const response = await dispatchMessage(msg);
+  if (response) writeOut(response);
+}
+
 /**
- * Standard JSON-RPC 2.0 stdio loop for MCP Server: bounded input, strict
- * envelopes, batch support. Malformed JSON gets a Parse error response
- * instead of being silently dropped (a client would otherwise wait forever).
+ * 标准 JSON-RPC 2.0 stdio 读取循环：
+ * 1. 通过串行队列处理每行请求，避免并发重入与未捕获 rejection；
+ * 2. 超长行立即报错并进入丢弃模式直至下一个换行符，避免截断分片被二次误解析；
+ * 3. 监听 end 事件，刷新不含末尾换行符的尾行。
  */
-async function runStdioServer() {
+function runStdioServer(
+  input: NodeReadableStream = process.stdin,
+  output: NodeWritableStream = process.stdout,
+  options: { maxLineBytes?: number } = {},
+): Promise<void> {
+  const maxLineBytes = options.maxLineBytes ?? MAX_LINE_BYTES;
   let buffer = "";
+  let discardingOversized = false;
+  let chain: Promise<void> = Promise.resolve();
 
-  process.stdin.setEncoding("utf-8");
-  process.stdin.on("data", async (chunk: string) => {
-    buffer += chunk;
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
+  const writeOut = (obj: unknown) => {
+    output.write(JSON.stringify(obj) + "\n");
+  };
 
-    // The remainder without a newline is the pending line: cap it so a client
-    // streaming an endless line cannot grow memory without bound.
-    if (buffer.length > MAX_LINE_BYTES) {
-      sendResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: line exceeds ${MAX_LINE_BYTES} bytes` } });
+  const enqueue = (task: () => Promise<void> | void) => {
+    chain = chain
+      .then(() => task())
+      .catch(() => {
+        writeOut({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } });
+      });
+  };
+
+  const emitOversizedError = () => {
+    enqueue(() => {
+      writeOut({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: line exceeds ${maxLineBytes} bytes` } });
+    });
+  };
+
+  input.setEncoding("utf-8");
+
+  return new Promise<void>((resolve) => {
+    input.on("data", (chunk: string) => {
+      let remaining = chunk;
+
+      if (discardingOversized) {
+        const newlineIndex = remaining.indexOf("\n");
+        if (newlineIndex === -1) {
+          return;
+        }
+        remaining = remaining.slice(newlineIndex + 1);
+        discardingOversized = false;
+      }
+
+      buffer += remaining;
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+
+      for (const line of lines) {
+        enqueue(() => handleRawLine(line, writeOut, maxLineBytes));
+      }
+
+      if (Buffer.byteLength(buffer, "utf8") > maxLineBytes) {
+        emitOversizedError();
+        buffer = "";
+        discardingOversized = true;
+      }
+    });
+
+    input.on("end", () => {
+      if (!discardingOversized && buffer.trim().length > 0) {
+        const trailing = buffer;
+        enqueue(() => handleRawLine(trailing, writeOut, maxLineBytes));
+      }
       buffer = "";
-    }
+      discardingOversized = false;
+      chain.finally(resolve);
+    });
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      if (line.length > MAX_LINE_BYTES) {
-        sendResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: line exceeds ${MAX_LINE_BYTES} bytes` } });
-        continue;
-      }
-
-      let msg: any;
-      try {
-        msg = JSON.parse(trimmed);
-      } catch {
-        sendResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
-        continue;
-      }
-
-      if (Array.isArray(msg)) {
-        if (msg.length === 0) {
-          sendResponse(invalidRequest(null, "empty batch"));
-          continue;
-        }
-        if (msg.length > MAX_BATCH_ITEMS) {
-          sendResponse(invalidRequest(null, `batch exceeds ${MAX_BATCH_ITEMS} items`));
-          continue;
-        }
-        const responses = (await Promise.all(msg.map((item: any) => dispatchMessage(item)))).filter(Boolean);
-        if (responses.length > 0) sendResponse(responses.length === 1 && msg.length === 1 ? responses[0] : responses);
-        continue;
-      }
-
-      // Notifications produce no response at all.
-      const response = await dispatchMessage(msg);
-      if (response) sendResponse(response);
-    }
+    input.on("error", () => {
+      chain.finally(resolve);
+    });
   });
 }
 
-function sendResponse(obj: any) {
-  process.stdout.write(JSON.stringify(obj) + "\n");
+function isMainEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const resolvedEntry = realpathSync(entry);
+    const resolvedSelf = realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === "win32"
+      ? resolvedEntry.toLowerCase() === resolvedSelf.toLowerCase()
+      : resolvedEntry === resolvedSelf;
+  } catch {
+    return false;
+  }
 }
 
-if (process.argv[1] && process.argv[1].endsWith("server.ts") || process.argv[1]?.endsWith("server.js")) {
-  runStdioServer();
+if (isMainEntry()) {
+  void runStdioServer();
 }
 
 export { tools, runStdioServer };

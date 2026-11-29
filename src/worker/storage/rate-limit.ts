@@ -62,7 +62,7 @@ export function limitKeyRequest(env: Env, keyId: string, limit: number): Promise
  * client-controlled X-Forwarded-For, query params or a shared "anonymous"
  * fallback bucket. Validate both IPv4 and IPv6 and normalize with URL.
  */
-function trustedIp(request: Request): string | null {
+export function trustedIp(request: Request): string | null {
   const input = request.headers.get("CF-Connecting-IP")?.trim();
   if (!input || input.length > 45 || !/^[0-9a-fA-F:.]+$/.test(input)) return null;
   try {

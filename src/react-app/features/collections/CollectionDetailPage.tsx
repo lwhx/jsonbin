@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { createCollection, getCollection, getCollectionBins, removeCollection, saveCollection } from "./api";
@@ -25,7 +25,7 @@ export function CollectionDetailPage({ id, onBack, onSaved, onDeleted, onOpenBin
     if (!query.data || dirty) return;
     setBaseline(query.data); setForm({ name: query.data.meta.name, description: query.data.meta.description });
   }, [query.data]);
-  useEffect(() => { onDirtyChange(dirty || busy); }, [dirty, busy, onDirtyChange]);
+  useLayoutEffect(() => { onDirtyChange(dirty || busy); }, [dirty, busy, onDirtyChange]);
   useEffect(() => {
     if (!dirty) return;
     const prevent = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };

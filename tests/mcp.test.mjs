@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
 import { createSystemHarness } from './support/system-harness.mjs';
-import { tools, dispatchMessage, normalizeErrorPayload } from '../mcp/server.js';
+import { tools, dispatchMessage, normalizeErrorPayload, runStdioServer } from '../mcp/server.js';
 import { JsonBinError, EtagConflictError, AuthenticationError } from '../sdk/typescript/dist/index.js';
 import pkg from '../package.json' with { type: 'json' };
 
@@ -163,10 +164,10 @@ test('MCP Server: error payloads use the stable error vocabulary', async () => {
   assert.equal(etag.error, 'etag_conflict');
   assert.equal(etag.statusCode, 412);
 
-  // Non-SDK failures degrade to a generic operation_failed without a stack trace
+  // 非 SDK 异常与 Worker 端对齐，统一返回 server_error，不泄露内部消息或堆栈
   const generic = normalizeErrorPayload(new Error('boom'));
-  assert.equal(generic.error, 'operation_failed');
-  assert.equal(generic.message, 'boom');
+  assert.equal(generic.error, 'server_error');
+  assert.equal(generic.message, 'Operation failed');
 
   // Auth codes are normalized to the documented vocabulary
   const auth = normalizeErrorPayload(new AuthenticationError('unauthorized', { error: 'unauthorized' }));
@@ -188,4 +189,88 @@ test('MCP Server: error payloads use the stable error vocabulary', async () => {
   }));
   assert.equal(validation.error, 'validation_failed');
   assert.equal(validation.issues.length, 1);
+});
+
+test('MCP Server: 防原型链越界、严格工具参数校验与 stdio 流边界处理', async () => {
+  // 1. 原型链属性绝不能命中 tools
+  for (const protoName of ['toString', 'constructor', '__proto__', 'valueOf']) {
+    const res = await dispatchMessage({
+      jsonrpc: '2.0',
+      id: `proto-${protoName}`,
+      method: 'tools/call',
+      params: { name: protoName, arguments: {} },
+    });
+    assert.equal(res.result.isError, true);
+    assert.equal(JSON.parse(res.result.content[0].text).error, 'unknown_tool');
+  }
+
+  // 2. params.name 与 params.arguments 类型严格校验
+  const badName = await dispatchMessage({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 123 } });
+  assert.equal(badName.error.code, -32600);
+  const badArgs = await dispatchMessage({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'list_bins', arguments: [] } });
+  assert.equal(badArgs.error.code, -32600);
+
+  // 3. 工具入口阻止路径遍历与非法参数（无需触发网络请求）
+  const traversalPatch = await dispatchMessage({
+    jsonrpc: '2.0',
+    id: 12,
+    method: 'tools/call',
+    params: {
+      name: 'merge_patch_bin',
+      arguments: { id: '11111111-1111-4111-8111-111111111111/meta', patch: { locked: false }, etag: '"e1"' },
+    },
+  });
+  assert.equal(traversalPatch.result.isError, true);
+  assert.equal(JSON.parse(traversalPatch.result.content[0].text).error, 'validation_failed');
+
+  const traversalGet = await dispatchMessage({
+    jsonrpc: '2.0',
+    id: 13,
+    method: 'tools/call',
+    params: { name: 'get_bin', arguments: { idOrSlug: '../trash/bins' } },
+  });
+  assert.equal(traversalGet.result.isError, true);
+  assert.equal(JSON.parse(traversalGet.result.content[0].text).error, 'validation_failed');
+
+  const badVersion = await dispatchMessage({
+    jsonrpc: '2.0',
+    id: 14,
+    method: 'tools/call',
+    params: { name: 'get_bin_version', arguments: { id: '11111111-1111-4111-8111-111111111111', version: 0 } },
+  });
+  assert.equal(badVersion.result.isError, true);
+  assert.equal(JSON.parse(badVersion.result.content[0].text).error, 'validation_failed');
+
+  const emptyQuery = await dispatchMessage({
+    jsonrpc: '2.0',
+    id: 15,
+    method: 'tools/call',
+    params: { name: 'search_bins', arguments: { query: '   ' } },
+  });
+  assert.equal(emptyQuery.result.isError, true);
+  assert.equal(JSON.parse(emptyQuery.result.content[0].text).error, 'validation_failed');
+
+  // 4. stdio 流：超长行进入丢弃模式直至下一个换行符 + 尾行无换行符在 end 时刷新
+  const input = new PassThrough();
+  const outputs = [];
+  const output = {
+    write(chunk) {
+      outputs.push(JSON.parse(chunk.trim()));
+      return true;
+    },
+  };
+  const done = runStdioServer(input, output, { maxLineBytes: 80 });
+
+  // 分两块写入超过 80 字节的超长行，随后紧跟一条合法 ping（且尾行不带 \n）
+  input.write('{"jsonrpc":"2.0","id":1,"method":"' + 'x'.repeat(90));
+  input.write('still-oversized-tail"}\n');
+  input.write('{"jsonrpc":"2.0","id":2,"method":"ping"}');
+  input.end();
+  await done;
+
+  // 超长行只报一次 -32700，残留分片不二次报错，尾行 ping 正常响应
+  assert.equal(outputs.length, 2);
+  assert.equal(outputs[0].error.code, -32700);
+  assert.equal(outputs[1].id, 2);
+  assert.deepEqual(outputs[1].result, {});
 });

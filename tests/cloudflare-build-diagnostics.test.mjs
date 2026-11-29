@@ -43,4 +43,9 @@ test('Cloudflare permission failures remain safe and do not include secrets', as
   await assert.rejects(readCloudflareBuild({ accountId, buildId, token: 'private', fetchImpl: async () => response(null, 403) }), /HTTP 403/);
   await assert.rejects(readCloudflareBuild({ accountId, buildId, token: '' }), /Workers CI Read/);
   assert.equal(redactBuildLine('CLOUDFLARE_API_TOKEN=abc123 Authorization: Bearer very-long-token-secret-123456'), 'CLOUDFLARE_API_TOKEN=[REDACTED] Authorization: Bearer [REDACTED]');
+  const extraRedacted = redactBuildLine(
+    'jb_live_secretToken123456 JSONBIN_TOKEN=tok1 STAGING_PROBE_TOKEN=tok2 CF_ACCESS_CLIENT_SECRET=sec3 https://user:pass@example.com/hook?token=qtok&api_key=qkey',
+  );
+  assert.doesNotMatch(extraRedacted, /secretToken123456|tok1|tok2|sec3|user:pass|qtok|qkey/);
+  assert.match(extraRedacted, /https:\/\/\[REDACTED\]@example\.com\/hook\?token=\[REDACTED\]&api_key=\[REDACTED\]/);
 });

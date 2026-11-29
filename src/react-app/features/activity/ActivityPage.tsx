@@ -19,7 +19,13 @@ export function ActivityPage() {
     getNextPageParam: page => page.nextCursor ?? undefined, retry: false });
   const data = query.data ?? fallback;
   const entries = data?.pages.flatMap(page => page.items) ?? [];
-  const unique = entries.filter((entry, index) => entries.findIndex(other => other.id === entry.id) === index);
+  // 使用 Set 做 O(N) 去重，避免长分页列表出现 O(N²) 查找退化。
+  const seenIds = new Set<string>();
+  const unique = entries.filter(entry => {
+    if (seenIds.has(entry.id)) return false;
+    seenIds.add(entry.id);
+    return true;
+  });
   function refresh() {
     setFallback(data ?? null);
     void client.cancelQueries({ queryKey: key, exact: true });

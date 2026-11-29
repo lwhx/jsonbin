@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { emptyTrash, listTrash, purgeTrash, restoreTrash, type TrashRecord } from "./api";
@@ -6,10 +6,12 @@ import { emptyTrash, listTrash, purgeTrash, restoreTrash, type TrashRecord } fro
 export function TrashPage({ onOpen, onDirtyChange }: { onOpen: (id: string) => void; onDirtyChange: (dirty: boolean) => void }) {
   const client = useQueryClient();
   const confirm = useConfirm();
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const query = useQuery({ queryKey: ["trash-bins"], queryFn: ({ signal }) => listTrash(signal), retry: false });
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [notice, setNotice] = useState("");
   const [restoredId, setRestoredId] = useState<string | null>(null);
-  useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
+  useLayoutEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
   async function invalidate() {
     await Promise.all(["trash-bins", "bins", "bin", "bin-versions", "collections", "collection-bins"].map(key => client.invalidateQueries({ queryKey: [key] })));
   }
@@ -28,19 +30,26 @@ export function TrashPage({ onOpen, onDirtyChange }: { onOpen: (id: string) => v
       confirmLabel: "清空回收站",
       danger: true,
     }))) return;
+    if (!mounted.current) return;
     setBusy(true); setError(""); setNotice(""); setRestoredId(null);
     try {
       if (action === "restore") {
-        const record = await restoreTrash(item!); setRestoredId(record.meta.id);
+        const record = await restoreTrash(item!);
+        if (!mounted.current) return;
+        setRestoredId(record.meta.id);
         setNotice("已恢复为私有数据仓，过期时间已清除；历史版本和数据锁、模型锁保留。失效集合已解除关联。");
-      } else if (action === "purge") { await purgeTrash(item!); setNotice("数据仓及全部历史版本已永久删除。"); }
-      else {
+      } else if (action === "purge") {
+        await purgeTrash(item!);
+        if (!mounted.current) return;
+        setNotice("数据仓及全部历史版本已永久删除。");
+      } else {
         const results = await emptyTrash(items), failed = results.filter(result => result.status !== 200).length;
+        if (!mounted.current) return;
         setNotice(`已永久删除 ${results.length - failed} 个数据仓。`);
         if (failed) setError(`${failed} 项未删除，可能已被修改或恢复；请检查刷新后的列表再重试。`);
       }
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "操作失败，请重试。"); }
-    finally { await invalidate(); setBusy(false); }
+    } catch (caught) { if (mounted.current) setError(caught instanceof Error ? caught.message : "操作失败，请重试。"); }
+    finally { await invalidate(); if (mounted.current) setBusy(false); }
   }
   return <>
     <section className="hero bins-hero"><div><span className="eyebrow">数据生命周期</span><h1>回收站</h1><p>已删除和已到期的数据仓保留历史版本，可恢复为私有且永不过期的数据仓。</p></div>

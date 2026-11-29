@@ -1,20 +1,36 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { BarChart3, Activity, Clock, AlertTriangle, ShieldAlert, CheckCircle2 } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { BarChart3, Activity, Clock, ShieldAlert, CheckCircle2 } from "lucide-react";
+
+class AnalyticsApiError extends Error {
+  status: number;
+  constructor(status: number) {
+    super(status === 401 ? "登录已过期，请重新登录。" : "无法加载分析数据");
+    this.status = status;
+  }
+}
 
 export function AnalyticsPage() {
+  const client = useQueryClient();
   const [range, setRange] = useState<"1h" | "24h" | "7d" | "30d">("24h");
 
   const query = useQuery({
     queryKey: ["analytics", range],
     queryFn: async ({ signal }) => {
-      const res = await fetch(`/api/v1/analytics/overview?range=${range}`, {
-        credentials: "include",
-        signal,
-      });
-      if (!res.ok) throw new Error("无法加载分析数据");
+      let res: Response;
+      try {
+        res = await fetch(`/api/v1/analytics/overview?range=${range}`, {
+          credentials: "include",
+          signal,
+        });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        throw new AnalyticsApiError(0);
+      }
+      if (!res.ok) throw new AnalyticsApiError(res.status);
       return res.json();
     },
+    retry: false,
     refetchInterval: 30000,
   });
 
@@ -59,11 +75,20 @@ export function AnalyticsPage() {
           ))}
         </div>
       ) : query.isError ? (
-        <div className="panel detail-error">
+        <div className="panel detail-error" role="alert">
           <p>{query.error.message}</p>
           <button type="button" className="secondary-button" onClick={() => query.refetch()}>
             重试
           </button>
+          {query.error instanceof AnalyticsApiError && query.error.status === 401 && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => client.invalidateQueries({ queryKey: ["auth-me"] })}
+            >
+              重新登录
+            </button>
+          )}
         </div>
       ) : (
         <>

@@ -40,13 +40,18 @@ export function formatContentType(format: ExportFormat): string {
  * quoted so the round trip preserves JSON types; sequences render as proper
  * block lists (no duplicated trailing lines).
  */
-const YAML_SCALAR_WORDS = /^(?:true|false|null|yes|no|on|off|~)$/i;
-const YAML_NUMERIC = /^[-+]?(\d[\d_]*(?:\.\d*)?(?:[eE][-+]?\d+)?|\.\d[\d_]*)$/;
+const YAML_SCALAR_WORDS = /^(?:true|false|null|yes|no|on|off|~|y|n|\+?\.inf|-\.inf|\.nan)$/i;
+const YAML_NUMERIC = /^[-+]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|\d[\d_]*(?:\.\d*)?(?:[eE][-+]?\d+)?|\.\d[\d_]*)$/;
+const YAML_DATE_LIKE = /^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2})?/;
 
 function yamlString(value: string): string {
+  // 包含换行、制表符、控制字符或文档分隔标记的字符串必须转义，防止注入 YAML 顶层键或文档分隔符
   const ambiguous = value === ""
+    || value === "..."
+    || /[\r\n\t\x00-\x1f\x7f\u0085\u2028\u2029]/.test(value)
     || YAML_SCALAR_WORDS.test(value)
     || YAML_NUMERIC.test(value)
+    || YAML_DATE_LIKE.test(value)
     || value !== value.trim()
     || /^[-?:,[\]{}#&*!|>'"%@`]/.test(value)
     || value.includes(": ") || value.endsWith(":") || value.includes(" #");
@@ -54,7 +59,10 @@ function yamlString(value: string): string {
 }
 
 function yamlKey(key: string): string {
-  return /^[a-zA-Z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+  // 保留标量字面量、纯数字键及连字符开头键（如 --- / -a）必须加引号，避免解析歧义
+  return /^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/.test(key) && !YAML_SCALAR_WORDS.test(key) && !YAML_NUMERIC.test(key)
+    ? key
+    : JSON.stringify(key);
 }
 
 function yamlLines(value: unknown, indent: number): string[] {
@@ -116,13 +124,15 @@ value = ${tomlInline(value)}
     if (table.path) lines.push(`
 [${table.path}]`);
     for (const [k, v] of Object.entries(table.obj)) {
-      const path = table.path ? `${table.path}.${k}` : k;
+      // 表路径每段键名均须转义，杜绝含 ] 或换行符的键名注入伪造节头
+      const segment = formatTomlKey(k);
+      const path = table.path ? `${table.path}.${segment}` : segment;
       if (typeof v === "object" && v !== null && !Array.isArray(v)) {
         tables.push({ path, obj: v as Record<string, unknown> });
       } else if (Array.isArray(v) && v.length > 0 && v.every(item => typeof item === "object" && item !== null && !Array.isArray(item))) {
         arrayTables.push({ path, rows: v as unknown as Record<string, unknown>[] });
       } else {
-        lines.push(`${formatTomlKey(k)} = ${tomlInline(v)}`);
+        lines.push(`${segment} = ${tomlInline(v)}`);
       }
     }
   }
@@ -143,7 +153,7 @@ value = ${tomlInline(value)}
 function tomlInline(v: unknown): string {
   if (v === null || v === undefined) return '""';
   if (typeof v === "boolean") return v ? "true" : "false";
-  if (typeof v === "number") return String(v);
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : '""';
   if (typeof v === "string") return JSON.stringify(v);
   if (Array.isArray(v)) {
     // Homogeneous scalar arrays stay native; anything containing an object
@@ -151,7 +161,13 @@ function tomlInline(v: unknown): string {
     const scalars = v.every(item => item === null || ["boolean", "number", "string"].includes(typeof item));
     return scalars ? `[${v.map(tomlInline).join(", ")}]` : JSON.stringify(JSON.stringify(v));
   }
-  return JSON.stringify(v);
+  if (typeof v === "object") {
+    // 嵌套对象序列化为合规 TOML 内联表 { k = v }，避免输出非法 JSON 冒号语法
+    const entries = Object.entries(v as Record<string, unknown>)
+      .map(([k, val]) => `${formatTomlKey(k)} = ${tomlInline(val)}`);
+    return `{ ${entries.join(", ")} }`;
+  }
+  return JSON.stringify(String(v));
 }
 
 function formatTomlKey(k: string): string {
@@ -176,12 +192,20 @@ export function jsonToEnv(value: unknown, prefix = ""): string {
   }
 
   const lines: string[] = [];
-  const seen = new Map<string, number>();
+  const usedKeys = new Set<string>();
   function emitKey(raw: string): string {
-    const key = raw.toUpperCase().replace(/[^A-Z0-9_]/g, "_").replace(/^(?=[0-9])/, "_");
-    const n = seen.get(key) ?? 0;
-    seen.set(key, n + 1);
-    return n === 0 ? key : `${key}_${n + 1}`;
+    const normalized = raw.toUpperCase().replace(/[^A-Z0-9_]/g, "_").replace(/^(?=[0-9])/, "_");
+    const base = normalized || "_EMPTY";
+    if (!usedKeys.has(base)) {
+      usedKeys.add(base);
+      return base;
+    }
+    // 递增后缀直到全局唯一，避免与已有 *_2 键名碰撞覆写
+    let suffix = 2;
+    while (usedKeys.has(`${base}_${suffix}`)) suffix++;
+    const candidate = `${base}_${suffix}`;
+    usedKeys.add(candidate);
+    return candidate;
   }
 
   function traverse(obj: Record<string, unknown>, currentPrefix: string) {

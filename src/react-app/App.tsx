@@ -56,6 +56,7 @@ const TrashPage = lazy(() => import("./features/trash/TrashPage").then(m => ({ d
 const SettingsPage = lazy(() => import("./features/settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
 const SearchPage = lazy(() => import("./features/search/SearchPage").then(m => ({ default: m.SearchPage })));
 import { Dialog } from "./components/Dialog";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { useConfirm } from "./components/ConfirmDialog";
 import { useToast } from "./components/Toast";
 import { ExpiryLabel, expiryFromInput } from "./features/bins/expiry";
@@ -172,15 +173,22 @@ function timeAgo(value: string) {
 
 function App() {
   const [dark, setDark] = useState(() => {
-    const saved = localStorage.getItem("theme");
-    return saved
-      ? saved === "dark"
-      : window.matchMedia("(prefers-color-scheme: dark)").matches;
+    try {
+      const saved = localStorage.getItem("theme");
+      if (saved) return saved === "dark";
+    } catch {
+      // 隐私模式或存储受限时安全回退至系统配色偏好。
+    }
+    return window.matchMedia("(prefers-color-scheme: dark)").matches;
   });
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
-    localStorage.setItem("theme", dark ? "dark" : "light");
+    try {
+      localStorage.setItem("theme", dark ? "dark" : "light");
+    } catch {
+      // 忽略本地存储写入异常，避免影响主题切换与页面渲染。
+    }
   }, [dark]);
 
   const auth = useQuery({
@@ -463,24 +471,32 @@ function AuthenticatedApp({
 
   useEffect(() => {
     let active = true;
+    let prompting = false;
     async function changed() {
       const next = window.location.hash;
       const currentRoute = routeRef.current;
       if (next === currentRoute) return;
       if (detailDirtyRef.current) {
-        window.history.pushState(null, "", currentRoute || window.location.pathname);
-        const leave = await confirm({
-          title: "放弃未保存的修改？",
-          message: "当前页面还有未保存内容，离开后这些修改将丢失。",
-          confirmLabel: "放弃并离开",
-          cancelLabel: "继续编辑",
-          danger: true,
-        });
-        if (!active || !leave) return;
-        setDetailDirty(false);
-        routeRef.current = next;
-        setRoute(next);
-        window.history.replaceState(null, "", next || window.location.pathname);
+        // 使用 replaceState 还原地址栏展示，避免反复压入无效历史记录。
+        window.history.replaceState(null, "", currentRoute || window.location.pathname);
+        if (prompting) return;
+        prompting = true;
+        try {
+          const leave = await confirm({
+            title: "放弃未保存的修改？",
+            message: "当前页面还有未保存内容，离开后这些修改将丢失。",
+            confirmLabel: "放弃并离开",
+            cancelLabel: "继续编辑",
+            danger: true,
+          });
+          if (!active || !leave) return;
+          setDetailDirty(false);
+          routeRef.current = next;
+          setRoute(next);
+          window.history.replaceState(null, "", next || window.location.pathname);
+        } finally {
+          prompting = false;
+        }
         return;
       }
       setDetailDirty(false);
@@ -526,23 +542,37 @@ function AuthenticatedApp({
     return "需要配置存储";
   }, [health.data]);
 
+  const loggingOutRef = useRef(false);
   async function logout() {
-    if (detailDirty && !await confirm({
+    if (loggingOutRef.current) return;
+    if ((detailDirtyRef.current || detailDirty) && !await confirm({
       title: "退出登录？",
       message: "当前页面还有未保存内容，退出登录后这些修改将丢失。",
       confirmLabel: "退出登录",
       cancelLabel: "继续编辑",
       danger: true,
     })) return;
-    window.dispatchEvent(new Event("jsonbin:logout"));
-    setDetailDirty(false);
-    await fetch("/api/v1/auth/logout", {
-      method: "POST",
-      credentials: "include",
-    });
-    queryClient.setQueryData(["auth-me"], null);
-    await queryClient.cancelQueries();
-    queryClient.clear();
+    loggingOutRef.current = true;
+    try {
+      const response = await fetch("/api/v1/auth/logout", {
+        method: "POST",
+        credentials: "include",
+      });
+      if (!response.ok) {
+        toast("退出登录失败，请稍后重试。", "error");
+        return;
+      }
+      // 仅在服务端安全退出成功后才广播退出事件并清理本地会话与缓存。
+      window.dispatchEvent(new Event("jsonbin:logout"));
+      setDetailDirty(false);
+      queryClient.setQueryData(["auth-me"], null);
+      await queryClient.cancelQueries();
+      queryClient.clear();
+    } catch {
+      toast("退出登录失败，请检查网络后重试。", "error");
+    } finally {
+      loggingOutRef.current = false;
+    }
   }
 
   const totalStorage =
@@ -653,6 +683,7 @@ function AuthenticatedApp({
         </header>
 
         <div className="content">
+          <ErrorBoundary resetKey={route}>
           <Suspense fallback={<section className="panel" role="status">正在加载页面…</section>}>
           {route.startsWith('#/search') ? <SearchPage key={route} route={route} /> : binId ? (
             <BinDetailPage key={binId} id={binId} dark={dark} onDirtyChange={setDetailDirty}
@@ -697,6 +728,7 @@ function AuthenticatedApp({
             />
           )}
           </Suspense>
+          </ErrorBoundary>
         </div>
       </main>
 
@@ -789,7 +821,7 @@ function Overview({
           note={collections.isError ? "加载失败" : "逻辑分组"}
           icon={Boxes}
         />
-        <MetricCard label="版本数" value={String(bins.reduce((n, b) => n + b.currentVersion, 0))} note="不可变历史" icon={Activity} />
+        <MetricCard label="累计版本编号" value={String(bins.reduce((n, b) => n + b.currentVersion, 0))} note="版本高水位合计" icon={Activity} />
         <MetricCard
           label="存储用量"
           value={formatBytes(totalStorage)}
@@ -910,7 +942,7 @@ function BinsPage({
 
   const allTags = Array.from(new Set(bins.flatMap(b => b.tags ?? []))).sort();
 
-  const filtered = bins.filter((bin) => {
+  const filtered = useMemo(() => bins.filter((bin) => {
     if (filterTab === "pinned" && !bin.pinned) return false;
     if (filterTab === "favorite" && !bin.favorite) return false;
     if (selectedTag && !(bin.tags ?? []).includes(selectedTag)) return false;
@@ -924,9 +956,24 @@ function BinsPage({
       (bin.tags ?? []).some(t => t.toLowerCase().includes(query)) ||
       bin.id.toLowerCase().includes(query)
     );
-  });
+  }), [bins, filterTab, selectedTag, search]);
 
-  const allSelected = filtered.length > 0 && selectedIds.length === filtered.length;
+  const filteredIdSet = useMemo(() => new Set(filtered.map(b => b.id)), [filtered]);
+
+  // 筛选条件或列表更新时收缩已选集合，防止切回筛选或执行批处理时误操作隐藏数据仓。
+  useEffect(() => {
+    setSelectedIds(prev => {
+      const next = prev.filter(id => filteredIdSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [filteredIdSet]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const visibleSelectedIds = useMemo(
+    () => filtered.filter(b => selectedSet.has(b.id)).map(b => b.id),
+    [filtered, selectedSet],
+  );
+  const allSelected = filtered.length > 0 && filtered.every(b => selectedSet.has(b.id));
 
   function toggleSelectAll() {
     if (allSelected) {
@@ -936,30 +983,45 @@ function BinsPage({
     }
   }
 
-  function toggleSelectOne(id: string, e: React.MouseEvent) {
-    e.stopPropagation();
+  function toggleSelectOne(id: string) {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
     );
   }
 
   async function executeBatch() {
-    if (!batchAction || selectedIds.length === 0 || batchBusy) return;
-    // Destructive batch operations get the same guard as a single delete.
+    const targetIds = visibleSelectedIds;
+    if (!batchAction || targetIds.length === 0 || batchBusy) return;
+    // 破坏性批量操作沿用与单条删除一致的确认保护。
     if (batchAction === "trash" && !await confirm({
       title: "移入回收站",
-      message: `确定要将选中的 ${selectedIds.length} 个数据仓移入回收站吗？移入后仍可从回收站恢复。`,
+      message: `确定要将选中的 ${targetIds.length} 个数据仓移入回收站吗？移入后仍可从回收站恢复。`,
       confirmLabel: "移入回收站",
       danger: true,
     })) return;
 
     setBatchBusy(true);
     try {
-      // One parallel round of reads replaces a serial ETag chain.
-      const itemsToProcess = (await Promise.all(selectedIds.map(async id => {
-        const binRes = await fetch(`/api/v1/bins/${id}`, { credentials: "include" });
-        return binRes.ok ? { id, etag: (await binRes.json()).etag as string } : null;
-      }))).filter((item): item is { id: string; etag: string } => item !== null);
+      // 分批限制并发预取 ETag（每批 6 个），避免大量选中项同时发起请求并容错单项失败。
+      const BATCH_ETAG_CONCURRENCY = 6;
+      const itemsToProcess: Array<{ id: string; etag: string }> = [];
+      for (let i = 0; i < targetIds.length; i += BATCH_ETAG_CONCURRENCY) {
+        const chunk = targetIds.slice(i, i + BATCH_ETAG_CONCURRENCY);
+        const settled = await Promise.allSettled(
+          chunk.map(async id => {
+            const binRes = await fetch(`/api/v1/bins/${encodeURIComponent(id)}`, { credentials: "include" });
+            if (!binRes.ok) return null;
+            const body = await binRes.json() as { etag?: string };
+            const etag = binRes.headers.get("ETag") ?? body.etag;
+            return etag ? { id, etag } : null;
+          }),
+        );
+        for (const entry of settled) {
+          if (entry.status === "fulfilled" && entry.value) {
+            itemsToProcess.push(entry.value);
+          }
+        }
+      }
 
       if (itemsToProcess.length === 0) {
         toast("无法读取所选数据仓的最新状态，请刷新列表后重试。", "error");
@@ -968,7 +1030,12 @@ function BinsPage({
 
       let payload: any = undefined;
       if (batchAction === "add_tags") {
-        payload = { tags: batchTag.split(/[,，\s]+/).map((t) => t.trim()).filter(Boolean) };
+        const parsedTags = batchTag.split(/[,，\s]+/).map((t) => t.trim()).filter(Boolean);
+        if (parsedTags.length === 0) {
+          toast("请输入至少一个有效标签。", "error");
+          return;
+        }
+        payload = { tags: parsedTags };
       } else if (batchAction === "set_visibility_public") {
         payload = { visibility: "public" };
       } else if (batchAction === "set_visibility_private") {
@@ -980,23 +1047,29 @@ function BinsPage({
           ? "set_visibility"
           : batchAction;
 
-      const response = await fetch("/api/v1/bins/batch", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          operation,
-          items: itemsToProcess,
-          payload,
-        }),
-      });
-      if (!response.ok) {
-        toast("批量操作提交失败，请重试。", "error");
-        return;
+      // 后端 /api/v1/bins/batch 单次上限 100 条，超过时自动分片提交
+      const allResults: Array<{ id: string; status: string }> = [];
+      for (let i = 0; i < itemsToProcess.length; i += 100) {
+        const chunk = itemsToProcess.slice(i, i + 100);
+        const response = await fetch("/api/v1/bins/batch", {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            operation,
+            items: chunk,
+            payload,
+          }),
+        });
+        if (!response.ok) {
+          toast("批量操作提交失败，请重试。", "error");
+          return;
+        }
+        const chunkResults: Array<{ id: string; status: string }> = (await response.json()).results ?? [];
+        allResults.push(...chunkResults);
       }
-      const results: Array<{ id: string; status: string }> = (await response.json()).results ?? [];
-      const updated = results.filter(result => result.status === "updated").length;
-      const failed = selectedIds.length - updated;
+      const updated = allResults.filter(result => result.status === "updated").length;
+      const failed = targetIds.length - updated;
       toast(
         failed
           ? `批量操作完成：${updated} 成功，${failed} 未生效（可能已被修改或处于锁定状态）。`
@@ -1090,7 +1163,7 @@ function BinsPage({
         <span>共 {filtered.length} 个</span>
       </div>
 
-      {selectedIds.length > 0 && (
+      {visibleSelectedIds.length > 0 && (
         <div
           className="panel"
           style={{
@@ -1104,7 +1177,7 @@ function BinsPage({
           }}
         >
           <span style={{ fontSize: "13px", fontWeight: "bold" }}>
-            已选 {selectedIds.length} 个数据仓：
+            已选 {visibleSelectedIds.length} 个数据仓：
           </span>
           <select
             value={batchAction}
@@ -1185,53 +1258,55 @@ function BinsPage({
       ) : filtered.length ? (
         <div className="bin-grid">
           {filtered.map((bin) => (
-            <button type="button" className="bin-card" key={bin.id} onClick={() => onOpen(bin.id)} aria-label={`打开数据仓 ${bin.name}`}>
-              <div className="bin-card-top">
-                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  <input
-                    type="checkbox"
-                    checked={selectedIds.includes(bin.id)}
-                    onClick={(e) => toggleSelectOne(bin.id, e)}
-                    onChange={() => {}}
-                    aria-label={`选择数据仓 ${bin.name}`}
-                  />
-                  <div className="file-icon large">
-                    <FileJson2 size={19} />
+            <div className="bin-card" key={bin.id}>
+              <input
+                type="checkbox"
+                className="bin-card-checkbox"
+                checked={selectedSet.has(bin.id)}
+                onChange={() => toggleSelectOne(bin.id)}
+                aria-label={`选择数据仓 ${bin.name}`}
+              />
+              <button type="button" className="bin-card-body" onClick={() => onOpen(bin.id)} aria-label={`打开数据仓 ${bin.name}`}>
+                <div className="bin-card-top">
+                  <div className="bin-card-icon-wrap">
+                    <div className="file-icon large">
+                      <FileJson2 size={19} />
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                    {bin.pinned && <span title="已置顶">📌</span>}
+                    {bin.favorite && <span title="已收藏">⭐</span>}
+                    <span className={`visibility-pill ${bin.visibility}`}>
+                      {bin.visibility === "private" && <LockKeyhole size={11} />}
+                      {bin.visibility === "private" ? "私有" : "公开"}
+                    </span>
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-                  {bin.pinned && <span title="已置顶">📌</span>}
-                  {bin.favorite && <span title="已收藏">⭐</span>}
-                  <span className={`visibility-pill ${bin.visibility}`}>
-                    {bin.visibility === "private" && <LockKeyhole size={11} />}
-                    {bin.visibility === "private" ? "私有" : "公开"}
-                  </span>
+
+                <h3>{bin.name}</h3>
+                {bin.slug && <code style={{ fontSize: "11px", color: "var(--accent-text)", marginBottom: "4px", display: "inline-block" }}>/b/{bin.slug}</code>}
+                <p>{bin.description || "暂无描述"}</p>
+
+                {bin.tags && bin.tags.length > 0 && (
+                  <div style={{ display: "flex", gap: "4px", flexWrap: "wrap", margin: "6px 0" }}>
+                    {bin.tags.map(t => (
+                      <span key={t} style={{ fontSize: "10px", padding: "1px 6px", borderRadius: "4px", background: "var(--border)", color: "var(--muted)" }}>
+                        #{t}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="bin-meta-row">
+                  <span>v{bin.currentVersion}</span>
+                  <span>{formatBytes(bin.size)}</span>
+                  <span>{timeAgo(bin.updatedAt)}</span>
                 </div>
-              </div>
 
-              <h3>{bin.name}</h3>
-              {bin.slug && <code style={{ fontSize: "11px", color: "var(--accent-text)", marginBottom: "4px", display: "inline-block" }}>/b/{bin.slug}</code>}
-              <p>{bin.description || "暂无描述"}</p>
-
-              {bin.tags && bin.tags.length > 0 && (
-                <div style={{ display: "flex", gap: "4px", flexWrap: "wrap", margin: "6px 0" }}>
-                  {bin.tags.map(t => (
-                    <span key={t} style={{ fontSize: "10px", padding: "1px 6px", borderRadius: "4px", background: "var(--border)", color: "var(--muted)" }}>
-                      #{t}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              <div className="bin-meta-row">
-                <span>v{bin.currentVersion}</span>
-                <span>{formatBytes(bin.size)}</span>
-                <span>{timeAgo(bin.updatedAt)}</span>
-              </div>
-
-              <div className="bin-id">{bin.id}</div>
-              <ExpiryLabel expiresAt={bin.expiresAt} />
-            </button>
+                <div className="bin-id">{bin.id}</div>
+                <ExpiryLabel expiresAt={bin.expiresAt} />
+              </button>
+            </div>
           ))}
         </div>
       ) : (
@@ -1290,16 +1365,26 @@ function CreateBinDialog({
   "hello": "world"
 }`);
   const [error, setError] = useState("");
+  const [templateError, setTemplateError] = useState("");
   const [saving, setSaving] = useState(false);
   const loggedOut = useRef(false);
+  const mounted = useRef(true);
+  const templateReqSeq = useRef(0);
+  const templateController = useRef<AbortController | null>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    mounted.current = true;
     const cancel = () => {
       loggedOut.current = true;
+      templateController.current?.abort();
+      templateController.current = null;
     };
     window.addEventListener("jsonbin:logout", cancel);
     return () => {
+      mounted.current = false;
+      templateController.current?.abort();
+      templateController.current = null;
       window.removeEventListener("jsonbin:logout", cancel);
     };
   }, []);
@@ -1307,8 +1392,11 @@ function CreateBinDialog({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(""); setIssues([]);
-    if (expiryMode === "custom" && (!expiryInput || new Date(expiryInput).getTime() <= Date.now())) {
-      setError("到期时间必须晚于当前时间，留空表示永不过期。"); return;
+    if (expiryMode === "custom") {
+      const date = new Date(expiryInput);
+      if (!expiryInput || !Number.isFinite(date.getTime()) || date.getTime() <= Date.now()) {
+        setError("到期时间必须晚于当前时间，留空表示永不过期。"); return;
+      }
     }
 
     let value: unknown;
@@ -1409,15 +1497,33 @@ function CreateBinDialog({
                   onChange={async (e) => {
                     const id = e.target.value;
                     setSelectedTemplateId(id);
-                    if (id) {
-                      try {
-                        const res = await fetch(`/api/v1/templates/${id}`, { credentials: "include" });
-                        if (res.ok) {
-                          const data = await res.json();
-                          setJsonText(JSON.stringify(data.value, null, 2));
-                          if (data.meta.schemaId) setSchemaId(data.meta.schemaId);
-                        }
-                      } catch {}
+                    setTemplateError("");
+                    // 每次切换递增序号并中止上一个在途模板请求，防止旧响应覆盖最新选择。
+                    const seq = ++templateReqSeq.current;
+                    templateController.current?.abort();
+                    templateController.current = null;
+                    if (!id) return;
+                    const abort = new AbortController();
+                    templateController.current = abort;
+                    try {
+                      const res = await fetch(`/api/v1/templates/${encodeURIComponent(id)}`, {
+                        credentials: "include",
+                        signal: abort.signal,
+                      });
+                      if (!mounted.current || loggedOut.current || seq !== templateReqSeq.current) return;
+                      if (!res.ok) {
+                        setTemplateError("无法加载所选模板内容，请重试。");
+                        return;
+                      }
+                      const data = await res.json();
+                      if (!mounted.current || loggedOut.current || seq !== templateReqSeq.current) return;
+                      setJsonText(JSON.stringify(data.value, null, 2));
+                      if (data.meta?.schemaId) setSchemaId(data.meta.schemaId);
+                    } catch (caught) {
+                      if (abort.signal.aborted || !mounted.current || loggedOut.current || seq !== templateReqSeq.current) return;
+                      setTemplateError(caught instanceof Error ? `模板加载失败：${caught.message}` : "无法加载所选模板内容，请重试。");
+                    } finally {
+                      if (templateController.current === abort) templateController.current = null;
                     }
                   }}
                 >
@@ -1428,6 +1534,7 @@ function CreateBinDialog({
                     </option>
                   ))}
                 </select>
+                {templateError && <p role="alert" className="login-error" style={{ margin: "6px 0 0" }}>{templateError}</p>}
               </label>
             )}
           </div>

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 export type ToastKind = "success" | "error" | "info";
@@ -9,20 +9,27 @@ const ToastContext = createContext<ToastFn | null>(null);
 
 const AUTO_DISMISS_MS = 3500;
 const ERROR_DISMISS_MS = 6000;
+const MAX_VISIBLE_TOASTS = 3;
 
 /**
- * Transient global feedback for actions whose own page is about to go away
- * (navigate after create, batch results) or that should not displace a page's
- * persistent notice/error area. Mirrors the ConfirmProvider wiring in
- * components/ConfirmDialog.tsx.
+ * 全局瞬时通知提供器：用于跨页跳转或批量操作后的轻量反馈。
+ * 卸载时统一清理全部自动关闭定时器，并在挤出旧通知时立即回收其定时器。
  */
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  const activeIds = useRef<number[]>([]);
   const nextId = useRef(0);
 
-  const dismiss = useCallback((id: number) => {
-    setToasts(list => list.filter(toast => toast.id !== id));
+  useEffect(() => {
+    return () => {
+      for (const timer of timers.current.values()) clearTimeout(timer);
+      timers.current.clear();
+      activeIds.current = [];
+    };
+  }, []);
+
+  const clearTimer = useCallback((id: number) => {
     const timer = timers.current.get(id);
     if (timer) {
       clearTimeout(timer);
@@ -30,12 +37,23 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const dismiss = useCallback((id: number) => {
+    activeIds.current = activeIds.current.filter(item => item !== id);
+    setToasts(list => list.filter(toast => toast.id !== id));
+    clearTimer(id);
+  }, [clearTimer]);
+
   const push = useCallback<ToastFn>((message, kind = "success") => {
     const id = ++nextId.current;
-    // A short stack keeps this feedback, not a log.
-    setToasts(list => [...list.slice(-2), { id, kind, message }]);
+    // 超过可见上限时立即回收被挤出旧通知的定时器。
+    while (activeIds.current.length >= MAX_VISIBLE_TOASTS) {
+      const evicted = activeIds.current.shift();
+      if (evicted !== undefined) clearTimer(evicted);
+    }
+    activeIds.current.push(id);
+    setToasts(list => [...list.slice(-(MAX_VISIBLE_TOASTS - 1)), { id, kind, message }]);
     timers.current.set(id, setTimeout(() => dismiss(id), kind === "error" ? ERROR_DISMISS_MS : AUTO_DISMISS_MS));
-  }, [dismiss]);
+  }, [clearTimer, dismiss]);
 
   return <ToastContext.Provider value={push}>
     {children}

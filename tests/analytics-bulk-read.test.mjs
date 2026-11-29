@@ -97,5 +97,7 @@ test('failed analytics bulk reads are visible as partial, not silently authorita
   assert.equal(result.partial, true);
   assert.equal(result.overview.totalRequests, 2);
   assert.deepEqual(result.statuses, [{ status: 200, count: 2 }]);
-  assert.equal((await queryAnalytics({ CACHE: undefined }, 24)).partial, true);
+  const noCache = await queryAnalytics({ CACHE: undefined }, 24);
+  assert.equal(noCache.partial, true);
+  assert.equal(noCache.overview.successRate, 100);
 });

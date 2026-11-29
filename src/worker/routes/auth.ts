@@ -9,7 +9,7 @@ import {
   sessionConfigured,
 } from "../auth/session";
 import { base64UrlEncode, timingSafeEqualText } from "../lib/crypto";
-import { allowedRequestOrigin } from "../auth/origin";
+import { allowedRequestOrigin, applicationOrigin } from "../auth/origin";
 import { readBoundedJson } from "../lib/system-http";
 import { checkPasswordLoginGuard, clearPasswordLoginFailures, recordPasswordLoginFailure } from "../storage/login-guard";
 import { SystemError } from "../../shared/system";
@@ -112,9 +112,9 @@ app.post("/login", async (c) => {
   });
 });
 
-app.post("/logout", (c) => {
+app.post("/logout", async (c) => {
   if (!allowedRequestOrigin(c.req.raw, c.env)) return c.json({ error: "origin_not_allowed" }, 403);
-  clearSession(c);
+  await clearSession(c);
   return c.json({ ok: true });
 });
 
@@ -124,27 +124,44 @@ app.get("/me", async (c) => {
   return c.json({ authenticated: true, user });
 });
 
-app.get("/github", (c) => {
+app.get("/github", async (c) => {
   if (!sessionConfigured(c.env)) return c.json({ error: "session_not_configured" }, 503);
   if (!c.env.GITHUB_CLIENT_ID || !c.env.GITHUB_CLIENT_SECRET || !c.env.GITHUB_ALLOWED_USER_ID) {
     return c.json({ error: "github_oauth_not_configured" }, 503);
   }
+  const origin = applicationOrigin(c.req.raw, c.env);
+  if (!origin) return c.json({ error: "origin_not_allowed" }, 403);
 
+  const secureCookie = new URL(origin).protocol === "https:";
   const state = base64UrlEncode(crypto.getRandomValues(new Uint8Array(32)));
+  // 生成 PKCE code_verifier 与 S256 code_challenge 防止授权码拦截攻击
+  const codeVerifier = base64UrlEncode(crypto.getRandomValues(new Uint8Array(32)));
+  const challengeBytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
+  const codeChallenge = base64UrlEncode(challengeBytes);
+
   setCookie(c, "jsonbin_oauth_state", state, {
     httpOnly: true,
-    secure: new URL(c.req.url).protocol === "https:",
+    secure: secureCookie,
+    sameSite: "Lax",
+    path: "/",
+    maxAge: 600,
+  });
+  setCookie(c, "jsonbin_oauth_pkce", codeVerifier, {
+    httpOnly: true,
+    secure: secureCookie,
     sameSite: "Lax",
     path: "/",
     maxAge: 600,
   });
 
-  const callback = new URL("/api/v1/auth/github/callback", c.req.url).toString();
+  const callback = `${origin}/api/v1/auth/github/callback`;
   const authorize = new URL("https://github.com/login/oauth/authorize");
   authorize.searchParams.set("client_id", c.env.GITHUB_CLIENT_ID);
   authorize.searchParams.set("redirect_uri", callback);
   authorize.searchParams.set("scope", "read:user");
   authorize.searchParams.set("state", state);
+  authorize.searchParams.set("code_challenge", codeChallenge);
+  authorize.searchParams.set("code_challenge_method", "S256");
 
   return c.redirect(authorize.toString());
 });
@@ -153,12 +170,14 @@ app.get("/github/callback", async (c) => {
   const code = c.req.query("code");
   const state = c.req.query("state");
   const expectedState = getCookie(c, "jsonbin_oauth_state");
+  const codeVerifier = getCookie(c, "jsonbin_oauth_pkce");
 
-  if (!code || !state || !expectedState || state !== expectedState) {
+  if (!code || !state || !expectedState || !codeVerifier || !await timingSafeEqualText(state, expectedState)) {
     return loginFailure(c, "invalid_oauth_state", 400);
   }
 
   deleteCookie(c, "jsonbin_oauth_state", { path: "/" });
+  deleteCookie(c, "jsonbin_oauth_pkce", { path: "/" });
 
   if (!sessionConfigured(c.env)) return loginFailure(c, "session_not_configured", 503);
 
@@ -170,7 +189,9 @@ app.get("/github/callback", async (c) => {
     return loginFailure(c, "github_oauth_not_configured", 503);
   }
 
-  const callback = new URL("/api/v1/auth/github/callback", c.req.url).toString();
+  const origin = applicationOrigin(c.req.raw, c.env);
+  if (!origin) return loginFailure(c, "origin_not_allowed", 403);
+  const callback = `${origin}/api/v1/auth/github/callback`;
 
   let tokenData: { access_token?: string; error?: string };
   try {
@@ -188,6 +209,7 @@ app.get("/github/callback", async (c) => {
           client_secret: c.env.GITHUB_CLIENT_SECRET,
           code,
           redirect_uri: callback,
+          ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
         }),
       },
     );

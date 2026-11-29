@@ -12,6 +12,13 @@ type Props = {
   initialFocus?: RefObject<HTMLElement | null>;
 };
 
+/** 模块级对话框栈，确保嵌套对话框场景下仅有栈顶对话框响应焦点限制与 Esc 关闭。 */
+const dialogStack: HTMLDivElement[] = [];
+
+function isTopDialog(dialog: HTMLDivElement | null): boolean {
+  return Boolean(dialog) && dialogStack[dialogStack.length - 1] === dialog;
+}
+
 export function Dialog({ titleId, children, onClose, dismissible = true, className = "", focusContainer = false, initialFocus }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const focusable = () => ref.current?.querySelector<HTMLElement>(
@@ -22,20 +29,24 @@ export function Dialog({ titleId, children, onClose, dismissible = true, classNa
     const previous = document.activeElement;
     const dialog = ref.current;
     if (!dialog) return;
+    dialogStack.push(dialog);
     (initialFocus?.current ?? focusable() ?? dialog).focus();
     const containFocus = (event: FocusEvent) => {
+      if (!isTopDialog(dialog)) return;
       if (event.target instanceof Node && !dialog.contains(event.target)) (focusable() ?? dialog).focus();
     };
     document.addEventListener("focusin", containFocus);
     return () => {
       document.removeEventListener("focusin", containFocus);
+      const index = dialogStack.lastIndexOf(dialog);
+      if (index !== -1) dialogStack.splice(index, 1);
       if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
     };
   }, []);
 
   useLayoutEffect(() => {
     const dialog = ref.current;
-    if (!dialog) return;
+    if (!dialog || !isTopDialog(dialog)) return;
     const active = document.activeElement;
     const activeInside = active instanceof Node && dialog.contains(active);
     const activeDisabled = active instanceof HTMLButtonElement && active.disabled;
@@ -43,13 +54,17 @@ export function Dialog({ titleId, children, onClose, dismissible = true, classNa
   });
 
   useEffect(() => {
-    if (focusContainer) ref.current?.focus();
+    if (focusContainer && isTopDialog(ref.current)) ref.current?.focus();
   }, [focusContainer]);
 
   function keyDown(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape" && dismissible && onClose) {
-      event.preventDefault();
-      onClose();
+    if (event.key === "Escape") {
+      if (!isTopDialog(event.currentTarget)) return;
+      if (dismissible && onClose) {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
       return;
     }
     if (event.key !== "Tab") return;

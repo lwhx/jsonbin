@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
 import { runPreviewSmoke, previewOrigin, SEC002_PREVIEW_ORIGIN } from '../scripts/check-sec002-preview.mjs';
 
 const requestId = 'f550edb6-75ee-4cbb-98d7-2fb6ed87d450';
@@ -77,4 +81,53 @@ test('SEC-002 preview smoke confirms password readiness without displaying crede
   const r = await runPreviewSmoke({ fetchImpl: mockService({ passwordEnabled: true }).transport });
   assert.equal(r.ok, true);
   assert.equal(r.warnings.length, 0);
+});
+
+test('usage-staging-smoke 支持从任意工作目录解析 jsonc，check-production 对非 JSON 响应不中断', async () => {
+  // 1. 从临时目录运行 usage-staging-smoke.mjs --check 仍能正确定位并解析 wrangler JSONC 配置
+  const stagingScript = resolve('scripts', 'usage-staging-smoke.mjs');
+  const stagingResult = await new Promise(done => {
+    const child = spawn(process.execPath, [stagingScript, '--check'], { cwd: tmpdir(), stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', c => stdout += c);
+    child.stderr.on('data', c => stderr += c);
+    child.on('exit', code => done({ code, stdout, stderr }));
+  });
+  assert.equal(stagingResult.code, 0, stagingResult.stderr);
+  assert.match(stagingResult.stdout, /isolation verified/);
+
+  // 2. check-production.mjs 在 /api/v1/system/health 返回 502 HTML 时按项报告状态码而不中断后续检查
+  const server = createServer((req, res) => {
+    if (req.url === '/api/v1/system/health') {
+      res.writeHead(502, { 'Content-Type': 'text/html' });
+      res.end('<html>Bad Gateway</html>');
+      return;
+    }
+    if (req.url === '/api/v1/auth/config') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ passwordEnabled: true, githubEnabled: false }));
+      return;
+    }
+    res.writeHead(401, { 'Cache-Control': 'no-store' });
+    res.end();
+  });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  const addr = server.address();
+  const origin = `http://127.0.0.1:${addr.port}`;
+  try {
+    const prodScript = resolve('scripts', 'check-production.mjs');
+    const prodResult = await new Promise(done => {
+      const child = spawn(process.execPath, [prodScript, origin], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', c => stdout += c);
+      child.stderr.on('data', c => stderr += c);
+      child.on('exit', code => done({ code, stdout, stderr }));
+    });
+    assert.equal(prodResult.code, 1);
+    assert.match(prodResult.stdout, /FAIL health service\/version\/bindings \(HTTP 502\)/);
+    assert.match(prodResult.stdout, /PASS at least one administrator auth provider configured/);
+    assert.match(prodResult.stdout, /PASS anonymous private management rejected/);
+  } finally {
+    await new Promise(done => server.close(done));
+  }
 });

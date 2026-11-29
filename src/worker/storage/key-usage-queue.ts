@@ -102,14 +102,28 @@ export async function consumeKeyUsageEvents(
       message.retry({ delaySeconds: 60 });
       continue;
     }
-    let delivered = false;
+    let deliveryStatus: "ok" | "retryable" | "rejected_permanent" = "retryable";
     try {
-      delivered = await deliverKeyUsageEvent(env, event);
+      deliveryStatus = await deliverKeyUsageEvent(env, event);
     } catch {
       // A transient DO error must never ACK and discard a queued event.
     }
-    if (delivered) message.ack();
-    else {
+    if (deliveryStatus === "ok") {
+      message.ack();
+    } else if (deliveryStatus === "rejected_permanent") {
+      // DO 确定性拒绝（如 409 UUID 冲突、422 超 35 天窗口）：不重复投递，也不混入可重放 DLQ
+      console.warn("key_usage_queue_delivery_failed", { reason: "event_rejected_by_counter" });
+      if (env.KEY_USAGE_DLQ_ARCHIVE) {
+        try {
+          await quarantineMessage(env.KEY_USAGE_DLQ_ARCHIVE, batch.queue, message, "rejected_usage_event");
+        } catch {
+          console.warn("key_usage_dlq_archive_failed", { reason: "storage_unavailable" });
+          message.retry({ delaySeconds: 60 });
+          continue;
+        }
+      }
+      message.ack();
+    } else {
       console.warn("key_usage_queue_delivery_failed", { reason: "counter_unavailable" });
       message.retry({ delaySeconds: 30 });
     }
@@ -121,9 +135,12 @@ export async function consumeKeyUsageEvents(
  * A persisted archive supports an explicitly authorized manual replay later.
  * Missing R2 binding or failed writes are retried, never silently ACKed.
  */
-/** Internal invalid-message quarantine: record a sanitized tombstone, NEVER the raw payload. */
-async function archiveInvalidMessage(
-  bucket: R2Bucket, queue: string, message: Message<unknown>,
+/** 写入脱敏隔离墓碑，绝不记录原始负载、凭据或用户标签。 */
+async function quarantineMessage(
+  bucket: R2Bucket,
+  queue: string,
+  message: Message<unknown>,
+  category: "invalid_usage_event" | "rejected_usage_event",
 ): Promise<void> {
   // Hash the system-generated message ID for a deterministic private object path.
   const input = new TextEncoder().encode(message.id);
@@ -132,7 +149,7 @@ async function archiveInvalidMessage(
   const day = new Date().toISOString().slice(0, 10);
   await bucket.put(
     `internal/key-usage-quarantine/v1/${day}/${hex}.json`,
-    JSON.stringify({ version: 1, category: "invalid_usage_event", sourceQueue: queue }),
+    JSON.stringify({ version: 1, category, sourceQueue: queue }),
     { httpMetadata: { contentType: "application/json" } },
   );
 }
@@ -161,7 +178,7 @@ export async function archiveKeyUsageDeadLetters(
           { httpMetadata: { contentType: "application/json" } },
         );
       } else {
-        await archiveInvalidMessage(env.KEY_USAGE_DLQ_ARCHIVE, batch.queue, message);
+        await quarantineMessage(env.KEY_USAGE_DLQ_ARCHIVE, batch.queue, message, "invalid_usage_event");
       }
       message.ack();
     } catch {
@@ -191,7 +208,7 @@ export async function replayArchivedKeyUsageEvent(
     if (!archived) return false;
     const event = parseQueuedKeyUsageEvent(JSON.parse(await archived.text()));
     if (!event || archiveKeyForEvent(event) !== key) return false;
-    return await deliverKeyUsageEvent(env, event);
+    return (await deliverKeyUsageEvent(env, event)) === "ok";
   } catch {
     return false;
   }

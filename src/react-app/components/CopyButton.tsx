@@ -28,8 +28,16 @@ export function CopyButton({
 }: Props) {
   const [state, setState] = useState<"idle" | "pending" | "copied" | "failed">("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timer.current) {
+        clearTimeout(timer.current);
+        timer.current = null;
+      }
+    };
   }, []);
 
   async function copy() {
@@ -43,9 +51,13 @@ export function CopyButton({
     } catch {
       next = "failed";
     }
+    if (!mountedRef.current) return;
     setState(next);
     if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setState("idle"), FEEDBACK_MS);
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      if (mountedRef.current) setState("idle");
+    }, FEEDBACK_MS);
   }
 
   return <button type="button" className={className} title={title} aria-label={ariaLabel ?? label}

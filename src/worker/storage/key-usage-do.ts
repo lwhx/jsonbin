@@ -79,7 +79,9 @@ export class ApiKeyUsageCounter {
           !EVENT_ID_PATTERN.test((raw as { eventId: string }).eventId)) {
         return Response.json({ error: "invalid_usage_event" }, { status: 400 });
       }
-      const { timestamp, eventId } = raw as { timestamp: string; eventId: string };
+      const { timestamp, eventId: rawEventId } = raw as { timestamp: string; eventId: string };
+      // 统一小写规范化事件 UUID，避免 SQLite 大小写敏感主键把同一事件重复计数
+      const eventId = rawEventId.toLowerCase();
       const now = Date.now();
       const millis = Date.parse(timestamp);
       // Once a day is eligible for pruning, a replay must never resurrect it.

@@ -4,7 +4,7 @@ export const patternLabels: Record<string, string> = {
   "template.*": "模板（全部事件）", "system.*": "系统（全部事件）",
 };
 export type Webhook = {
-  id: string; name: string; url: string; secret: string; events: string[];
+  id: string; name: string; url: string; secret?: string; secretConfigured?: boolean; etag?: string; events: string[];
   active: boolean; createdAt: string; updatedAt: string;
 };
 export type WebhookDelivery = {
@@ -23,12 +23,25 @@ export class WebhookApiError extends Error {
 async function request(path: string, init: RequestInit = {}) {
   let response: Response;
   try { response = await fetch(`/api/v1/webhooks${path}`, { ...init, credentials: "include", cache: "no-store" }); }
-  catch { throw new WebhookApiError(0); }
+  catch (error) {
+    // 放行请求取消异常，避免组件卸载或切换时被误报为网络断开。
+    if (init.signal?.aborted) throw error;
+    throw new WebhookApiError(0);
+  }
   if (!response.ok) throw new WebhookApiError(response.status);
   return response;
 }
 const etagCache = new Map<string, string>();
-/** The authoritative ETag comes from the detail endpoint; use before conditional writes. */
+/** 失效指定或全部本地缓存的 Webhook ETag，防止刷新或 412 冲突后死循环复用旧值。 */
+export function invalidateWebhookEtag(id?: string): void {
+  if (id) etagCache.delete(id);
+  else etagCache.clear();
+}
+/** 读取本地缓存的基准 ETag，供列表项未内联返回 ETag 时用于并发控制。 */
+export function getCachedWebhookEtag(id: string): string | undefined {
+  return etagCache.get(id);
+}
+/** 从详情端点拉取当前权威 ETag 并写入缓存；应在进入编辑态时获取，避免提交瞬间现拉架空乐观锁。 */
 export async function webhookEtag(id: string, signal?: AbortSignal): Promise<string> {
   const response = await request(`/${encodeURIComponent(id)}`, { signal });
   const etag = response.headers.get("etag");
@@ -36,16 +49,43 @@ export async function webhookEtag(id: string, signal?: AbortSignal): Promise<str
   return etag ?? etagCache.get(id) ?? "";
 }
 export async function listWebhooks(signal?: AbortSignal): Promise<{ items: Webhook[]; total: number }> {
-  return (await request("", { signal })).json();
+  const data = (await (await request("", { signal })).json()) as { items: Webhook[]; total: number };
+  // 刷新列表时清空旧 ETag 缓存，避免列表未返回 etag 时继续复用被外部并发修改过的旧缓存
+  etagCache.clear();
+  for (const item of data.items) {
+    if (item.etag) etagCache.set(item.id, item.etag);
+  }
+  return data;
 }
 export async function createWebhook(input: WebhookInput): Promise<Webhook> {
-  return (await request("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })).json();
+  const response = await request("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) });
+  const payload = await response.json() as Webhook | { webhook: Webhook };
+  const webhook = "webhook" in payload ? payload.webhook : payload;
+  const etag = response.headers.get("etag") ?? webhook.etag;
+  if (etag) etagCache.set(webhook.id, etag);
+  return etag ? { ...webhook, etag } : webhook;
 }
 export async function updateWebhook(id: string, etag: string, input: Partial<WebhookInput>): Promise<Webhook> {
-  return (await request(`/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "Content-Type": "application/json", "If-Match": etag }, body: JSON.stringify(input) })).json();
+  try {
+    const response = await request(`/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "Content-Type": "application/json", "If-Match": etag }, body: JSON.stringify(input) });
+    const payload = await response.json() as Webhook | { webhook: Webhook };
+    const webhook = "webhook" in payload ? payload.webhook : payload;
+    const nextEtag = response.headers.get("etag") ?? webhook.etag;
+    if (nextEtag) etagCache.set(id, nextEtag);
+    return nextEtag ? { ...webhook, etag: nextEtag } : webhook;
+  } catch (error) {
+    if (error instanceof WebhookApiError && error.status === 412) etagCache.delete(id);
+    throw error;
+  }
 }
 export async function deleteWebhook(id: string, etag: string): Promise<void> {
-  await request(`/${encodeURIComponent(id)}`, { method: "DELETE", headers: { "If-Match": etag } });
+  try {
+    await request(`/${encodeURIComponent(id)}`, { method: "DELETE", headers: { "If-Match": etag } });
+    etagCache.delete(id);
+  } catch (error) {
+    if (error instanceof WebhookApiError && error.status === 412) etagCache.delete(id);
+    throw error;
+  }
 }
 export async function listDeliveries(id: string, signal?: AbortSignal): Promise<{ items: WebhookDelivery[] }> {
   return (await request(`/${encodeURIComponent(id)}/deliveries`, { signal })).json();

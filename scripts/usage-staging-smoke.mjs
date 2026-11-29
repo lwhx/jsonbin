@@ -13,7 +13,90 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
-const CONFIG = "wrangler.usage-staging.jsonc";
+const STAGING_CONFIG_URL = new URL("../wrangler.usage-staging.jsonc", import.meta.url);
+const PROD_CONFIG_URL = new URL("../wrangler.jsonc", import.meta.url);
+
+/**
+ * 最小 JSONC 解析器：保留双引号字符串内容，剥离行注释（//）、块注释（/* ... *\/）与尾逗号。
+ */
+function parseJsonc(text) {
+  let noComments = "";
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (inString) {
+      noComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i++;
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+
+    noComments += ch;
+    i++;
+  }
+
+  // 去除字符串外的对象/数组尾逗号
+  let cleaned = "";
+  inString = false;
+  escaped = false;
+  for (let j = 0; j < noComments.length; j++) {
+    const ch = noComments[j];
+    if (inString) {
+      cleaned += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let k = j + 1;
+      while (k < noComments.length && /\s/.test(noComments[k])) k++;
+      if (noComments[k] === "}" || noComments[k] === "]") {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
+
+  return JSON.parse(cleaned);
+}
+
 const MODE = process.argv.slice(2);
 const running = MODE.length === 1 && MODE[0] === "--run";
 const checking = MODE.length === 0 || (MODE.length === 1 && MODE[0] === "--check");
@@ -23,8 +106,8 @@ if (!running && !checking) {
 }
 
 function configCheck() {
-  const staging = JSON.parse(readFileSync(CONFIG, "utf8"));
-  const prod = JSON.parse(readFileSync("wrangler.jsonc", "utf8"));
+  const staging = parseJsonc(readFileSync(STAGING_CONFIG_URL, "utf8"));
+  const prod = parseJsonc(readFileSync(PROD_CONFIG_URL, "utf8"));
   assert.equal(staging.name, "jsonbin-usage-staging");
   assert.equal(staging.main, "src/worker/usage-staging-entry.ts");
   assert.notEqual(staging.name, prod.name);

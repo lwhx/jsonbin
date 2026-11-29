@@ -9,6 +9,9 @@ export function applicationOrigin(request: Request, env: Env): string | null {
 }
 
 export function allowedRequestOrigin(request: Request, env: Env): boolean {
+  // 现代浏览器会发送 Sec-Fetch-Site：若存在且为跨站/同站跨子域，直接拒绝以增强 CSRF 防御纵深
+  const fetchSite = request.headers.get('Sec-Fetch-Site');
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
   const origin = request.headers.get('Origin');
   // Non-browser clients authenticate separately and need not send Origin.
   return origin === null || origin === applicationOrigin(request, env);

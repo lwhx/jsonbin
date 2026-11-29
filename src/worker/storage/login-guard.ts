@@ -9,6 +9,7 @@
  */
 import { hmacSign } from "../lib/crypto";
 import { getJson, putJson, requireDataBucket } from "./r2";
+import { trustedIp } from "./rate-limit";
 
 const PREFIX = "auth/login-guard/";
 const FAILURE_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -46,9 +47,17 @@ function activeLock(value: StoredLoginGuard | null | undefined, now: number): Lo
 }
 
 async function keyForIp(env: Env, request: Request): Promise<string> {
-  // Cloudflare supplies this edge header. Never trust caller-provided
-  // X-Forwarded-For or X-Real-IP for account lockouts.
-  const ip = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+  // 仅接受 Cloudflare 边缘注入的 CF-Connecting-IP 并统一规范化 IPv4/IPv6
+  const rawHeader = request.headers.get("CF-Connecting-IP");
+  let ip: string | null = null;
+  if (rawHeader !== null) {
+    ip = trustedIp(request);
+    if (!ip) throw new Error("login_guard_identity_invalid");
+  } else {
+    // 生产（已配置 APP_ORIGIN）缺失边缘 IP 时严格 Fail-Closed，避免共享 unknown 桶导致全局锁死
+    if (env.APP_ORIGIN) throw new Error("login_guard_identity_missing");
+    ip = "unknown";
+  }
   const digest = await hmacSign(env.SESSION_SECRET!, `password-login/ip/v1\0${ip}`);
   return `${PREFIX}${digest}.json`;
 }

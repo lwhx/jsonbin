@@ -4,8 +4,9 @@ import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createSystemHarness } from './support/system-harness.mjs';
 
-async function withHarness(t) {
+async function withHarness(t, allowPrivate = true) {
   const h = await createSystemHarness('webhooks-' + crypto.randomUUID());
+  if (allowPrivate) h.env.WEBHOOK_ALLOW_PRIVATE_URLS = '1';
   t.after(() => h.close());
   return h;
 }

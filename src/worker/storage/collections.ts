@@ -7,6 +7,7 @@ import { isActiveBin, type StoredBinMeta } from "./bin-state";
 export type CollectionMeta = {
   id: string; name: string; description: string; slug: string;
   createdAt: string; updatedAt: string; status: "active" | "deleting" | "deleted";
+  deleteEtag?: string;
 };
 export type CollectionInput = { name: string; description?: string };
 function key(id: string) { return `collections/${id}/meta.json`; }
@@ -77,28 +78,46 @@ export async function detachBinFromCollection(env: Env, binId: string, collectio
 
 export async function deleteCollection(env: Env, id: string, expectedEtag: string) {
   const bucket = requireDataBucket(env);
-  let current = await getJson<CollectionMeta | ImportMarker>(bucket, key(id));
-  if (!current || isImportMarker(current.value)) return null;
-  if (current.value.status === "deleted") { await syncSearchResource(env, 'collection', id, current.value); return { ok: true, detached: 0 }; }
-  if (current.value.status === "active") {
-    if (normalizeEtag(current.etag) !== normalizeEtag(expectedEtag)) throw new Error("etag_conflict");
-    const deleting = { ...current.value, status: "deleting" as const, updatedAt: new Date().toISOString() };
-    const stored = await putJson(bucket, key(id), deleting, { onlyIf: { etagMatches: normalizeEtag(current.etag) } });
+  const loaded = await getJson<CollectionMeta | ImportMarker>(bucket, key(id));
+  if (!loaded || isImportMarker(loaded.value)) return null;
+  let currentMeta: CollectionMeta = loaded.value;
+  let currentEtag = loaded.etag;
+  if (currentMeta.status === "deleted") {
+    await syncSearchResource(env, 'collection', id, currentMeta);
+    return { ok: true, detached: 0, alreadyDeleted: true };
+  }
+  if (currentMeta.status === "active") {
+    if (normalizeEtag(currentEtag) !== normalizeEtag(expectedEtag)) throw new Error("etag_conflict");
+    const deleting: CollectionMeta = {
+      ...currentMeta,
+      status: "deleting",
+      deleteEtag: normalizeEtag(expectedEtag),
+      updatedAt: new Date().toISOString(),
+    };
+    const stored = await putJson(bucket, key(id), deleting, { onlyIf: { etagMatches: normalizeEtag(currentEtag) } });
     if (!stored) throw new Error("etag_conflict");
-    current = { value: deleting, etag: stored.httpEtag, uploaded: stored.uploaded };
+    currentMeta = deleting;
+    currentEtag = stored.httpEtag;
+  } else if (currentMeta.status === "deleting") {
+    // 续跑 deleting 状态时始终校验当前 ETag（若记录了原授权 deleteEtag 则同时允许原 ETag 续跑）
+    const reqEtag = normalizeEtag(expectedEtag);
+    if (normalizeEtag(currentEtag) !== reqEtag && (!currentMeta.deleteEtag || currentMeta.deleteEtag !== reqEtag)) {
+      throw new Error("etag_conflict");
+    }
   }
   // A persistent deleting marker blocks new membership and lets a failed cleanup resume.
-  await syncSearchResource(env, 'collection', id, current.value);
+  await syncSearchResource(env, 'collection', id, currentMeta);
   const members = await listCollectionBins(env, id) ?? [];
   let detached = 0;
   for (const member of members) if (await detachBinFromCollection(env, member.id, id)) detached++;
-  const deletedMeta = { ...current.value, status: "deleted" as const, updatedAt: new Date().toISOString() };
+  const { deleteEtag: _deleteEtag, ...restMeta } = currentMeta;
+  const deletedMeta: CollectionMeta = { ...restMeta, status: "deleted", updatedAt: new Date().toISOString() };
   const stored = await putJson(bucket, key(id), deletedMeta,
-    { onlyIf: { etagMatches: normalizeEtag(current.etag) } });
+    { onlyIf: { etagMatches: normalizeEtag(currentEtag) } });
   if (!stored) {
     const latest = await getJson<CollectionMeta | ImportMarker>(bucket, key(id));
     if (!latest || isImportMarker(latest.value) || latest.value.status !== "deleted") throw new Error("collection_delete_conflict");
   }
   await syncSearchResource(env, 'collection', id, deletedMeta);
-  return { ok: true, detached };
+  return { ok: true, detached, alreadyDeleted: !stored };
 }

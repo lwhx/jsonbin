@@ -62,7 +62,53 @@ export function assertSchemaDefinition(schema: JsonSchema) {
       if (!/^#(?:\/.*)?$/.test(ref!) || /~(?![01])/.test(ref!)) invalid(path, "$ref", "仅支持当前模型中的 JSON Pointer 引用。");
       references.push([path, ref!]);
     }
-    function patternCheck(pattern: string) { try { new RegExp(pattern, "u"); } catch { invalid(path, "pattern", "正则表达式无效。"); } }
+    /** 检测正则是否包含反向引用或嵌套/重叠交替重复量词（防止 ReDoS 灾难性回溯）。 */
+    function hasUnsafeRegexPattern(pattern: string): boolean {
+      if (/\\\d/.test(pattern)) return true;
+      // 使用平衡括号栈追踪每一层分组内部是否出现重复量词或分支交替
+      const stack: { hasQuantifier: boolean; hasAlternation: boolean }[] = [];
+      let inCharClass = false;
+      for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+        if (ch === "\\") { i++; continue; }
+        if (inCharClass) {
+          if (ch === "]") inCharClass = false;
+          continue;
+        }
+        if (ch === "[") { inCharClass = true; continue; }
+        if (ch === "(") {
+          stack.push({ hasQuantifier: false, hasAlternation: false });
+          continue;
+        }
+        if (ch === ")") {
+          const frame = stack.pop();
+          if (!frame) continue;
+          const next = pattern[i + 1];
+          const quantified = next === "+" || next === "*" || (next === "{" && /^\{\d+,(?:\d*)\}/.test(pattern.slice(i + 1)));
+          if (quantified && (frame.hasQuantifier || frame.hasAlternation)) return true;
+          const parent = stack[stack.length - 1];
+          if (parent) {
+            if (frame.hasQuantifier || quantified) parent.hasQuantifier = true;
+            if (frame.hasAlternation) parent.hasAlternation = true;
+          }
+          continue;
+        }
+        const top = stack[stack.length - 1];
+        if (!top) continue;
+        if (ch === "|") top.hasAlternation = true;
+        else if (ch === "+" || ch === "*" || (ch === "{" && /^\{\d+,(?:\d*)\}/.test(pattern.slice(i)))) {
+          top.hasQuantifier = true;
+        }
+      }
+      return false;
+    }
+    function patternCheck(pattern: string) {
+      if (pattern.length > 256) invalid(path, "pattern", "正则表达式不能超过 256 个字符。");
+      if (hasUnsafeRegexPattern(pattern)) {
+        invalid(path, "pattern", "正则表达式包含可能导致回溯超时的嵌套量词、重复交替或反向引用。");
+      }
+      try { new RegExp(pattern, "u"); } catch { invalid(path, "pattern", "正则表达式无效。"); }
+    }
     if (node.format !== undefined && !Object.hasOwn(format, node.format)) invalid(path, "format", "不支持此格式，请使用标准格式或显式 pattern。");
     if (node.pattern !== undefined) patternCheck(node.pattern);
     for (const pattern of Object.keys(node.patternProperties ?? {})) patternCheck(pattern);

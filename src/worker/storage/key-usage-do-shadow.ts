@@ -46,8 +46,9 @@ export async function recordKeyUsageShadow(
 
   // Hono's requestId is generated on the server (not from incoming headers).
   // Direct shadow callers get one generated UUID, reused for all retry attempts.
-  const eventId = requestEventId === undefined ? crypto.randomUUID() : requestEventId;
-  if (!EVENT_ID_PATTERN.test(eventId)) return false;
+  const rawEventId = requestEventId === undefined ? crypto.randomUUID() : requestEventId;
+  if (!EVENT_ID_PATTERN.test(rawEventId)) return false;
+  const eventId = rawEventId.toLowerCase();
   const body = JSON.stringify({ timestamp: point.timestamp, eventId });
 
   let stub: DurableObjectStub;
@@ -88,22 +89,36 @@ export async function recordKeyUsageShadow(
   return false;
 }
 
-/** Queue consumer transport: independent of the producer's opt-in flag. */
+export type KeyUsageDeliveryStatus = "ok" | "retryable" | "rejected_permanent";
+
+/**
+ * Queue 消费者投递通道：独立于生产端影子开关，并区分成功、可重试故障与 DO 永久拒绝。
+ */
 export async function deliverKeyUsageEvent(
   env: UsageShadowEnv,
   event: { keyId: string; eventId: string; timestamp: string },
-): Promise<boolean> {
-  if (!env.KEY_USAGE_COUNTER || !KEY_ID.test(event.keyId) ||
+): Promise<KeyUsageDeliveryStatus> {
+  if (!KEY_ID.test(event.keyId) ||
       !EVENT_ID_PATTERN.test(event.eventId) || !UTC_TIMESTAMP.test(event.timestamp) ||
-      !Number.isFinite(Date.parse(event.timestamp))) return false;
+      !Number.isFinite(Date.parse(event.timestamp))) return "rejected_permanent";
+  if (!env.KEY_USAGE_COUNTER) return "retryable";
   try {
     const response = await scopedStub(env, event.keyId).fetch(
       "https://key-usage.internal/usage/increment",
-      { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ timestamp: event.timestamp, eventId: event.eventId }) },
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ timestamp: event.timestamp, eventId: event.eventId.toLowerCase() }),
+      },
     );
-    return response.ok;
-  } catch { return false; }
+    if (response.ok) return "ok";
+    if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+      return "rejected_permanent";
+    }
+    return "retryable";
+  } catch {
+    return "retryable";
+  }
 }
 
 export type ShadowDailyUsage = { day: string; count: number; lastUsedAt: string | null };

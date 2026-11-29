@@ -1,7 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSystemHarness } from './support/system-harness.mjs';
-import { JsonBinClient, EtagConflictError, NotFoundError, PermissionDeniedError } from '../sdk/typescript/dist/index.js';
+import {
+  JsonBinClient,
+  EtagConflictError,
+  NotFoundError,
+  PermissionDeniedError,
+  RateLimitError,
+  parseRetryAfter,
+  mapHttpError,
+} from '../sdk/typescript/dist/index.js';
 
 test('TypeScript SDK: full lifecycle (create, get, jsonPatch, mergePatch, publish, 304, error mapping)', async (t) => {
   const h = await createSystemHarness('sdk-ts-' + crypto.randomUUID());
@@ -203,6 +211,75 @@ test('TypeScript SDK: trash, history and search contracts match the real Worker 
     assert.deepEqual(purged.results, [{ id: created.meta.id, status: 200 }]);
     assert.equal((await client.trash.list()).items.some(i => i.meta.id === created.meta.id), false);
     await assert.rejects(() => client.bins.get(created.meta.id), NotFoundError);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('TypeScript SDK: 路径段编码、redirect=error、Retry-After 与 AbortSignal 清理回归', async () => {
+  const captured = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    captured.push({ url: String(url), init });
+    return Response.json({ ok: true, valid: true, revision: 1, detached: 2 });
+  };
+
+  try {
+    const client = new JsonBinClient({ baseUrl: 'https://example.test/', token: 'jb_live_test' });
+
+    // 路径遍历字符必须被编码，不会越权命中 /meta 或 /trash/bins
+    await client.bins.get('../trash/bins');
+    assert.equal(captured.at(-1).url, 'https://example.test/api/v1/b/..%2Ftrash%2Fbins');
+    assert.equal(captured.at(-1).init.redirect, 'error');
+
+    await client.bins.mergePatch('11111111-1111-4111-8111-111111111111/meta', null, { etag: '"e1"' });
+    assert.equal(
+      captured.at(-1).url,
+      'https://example.test/api/v1/bins/11111111-1111-4111-8111-111111111111%2Fmeta',
+    );
+    assert.equal(captured.at(-1).init.body, 'null');
+
+    await client.schemas.update('s/1', { name: 'Bool Schema', schema: true }, { etag: '"e1"' });
+    assert.equal(captured.at(-1).url, 'https://example.test/api/v1/schemas/s%2F1');
+    assert.deepEqual(JSON.parse(captured.at(-1).init.body), { name: 'Bool Schema', schema: true });
+
+    const delCol = await client.collections.delete('c/1', { etag: '"e1"' });
+    assert.equal(delCol.detached, 2);
+
+    const valRes = await client.schemas.validate('s/1', { a: 1 });
+    assert.equal(valRes.revision, 1);
+
+    await client.search.metadata('a&b=c', { type: 'bin', limit: 10, cursor: 'cur+1' });
+    assert.equal(captured.at(-1).url, 'https://example.test/api/v1/search?q=a%26b%3Dc&type=bin&limit=10&cursor=cur%2B1');
+
+    await client.search.content('k&v', 'all');
+    assert.equal(captured.at(-1).url, 'https://example.test/api/v1/search/content?q=k%26v&mode=all');
+
+    // Retry-After 解析：数字、HTTP-date 与非法值均不返回 NaN
+    assert.equal(parseRetryAfter('15'), 15);
+    assert.equal(parseRetryAfter('invalid-value', 42), 42);
+    const futureDate = new Date(Date.now() + 30_000).toUTCString();
+    const fromDate = parseRetryAfter(futureDate);
+    assert.ok(Number.isFinite(fromDate) && fromDate >= 1 && fromDate <= 35);
+    const mapped429 = mapHttpError(429, { error: 'rate_limit_exceeded' }, new Headers({ 'Retry-After': 'not-a-number' }));
+    assert.ok(mapped429 instanceof RateLimitError);
+    assert.equal(mapped429.retryAfter, 60);
+
+    // 预中止信号应使传给 fetch 的内部 signal 立刻处于 aborted 状态
+    const aborted = new AbortController();
+    aborted.abort(new Error('pre-aborted'));
+    await client.bins.list();
+    let removed = 0;
+    const fakeSignal = {
+      aborted: false,
+      addEventListener() {},
+      removeEventListener() { removed++; },
+    };
+    await client.request('/bins', { signal: fakeSignal });
+    assert.equal(removed, 1, '外部 AbortSignal 监听器必须在 finally 中释放');
+
+    await client.request('/bins', { signal: aborted.signal });
+    assert.equal(captured.at(-1).init.signal.aborted, true, '预中止的外部信号必须同步中止内部 controller');
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { systemApi } from './api';
 import type { SettingsRecord } from '../../../shared/system.ts';
@@ -15,10 +15,10 @@ export function SettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean
   const [dirty, setDirty] = useState(false), [importDirty, setImportDirty] = useState(false), [importBusy, setImportBusy] = useState(false), [exportBusy, setExportBusy] = useState(false);
   const [indexBusy, setIndexBusy] = useState(false);
   const guarded = dirty || importDirty || importBusy || exportBusy || indexBusy;
-  useEffect(() => { onDirtyChange(guarded); }, [guarded, onDirtyChange]);
+  useLayoutEffect(() => { onDirtyChange(guarded); }, [guarded, onDirtyChange]);
   useEffect(() => { if (!guarded) return; const prevent = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; }; window.addEventListener('beforeunload', prevent); return () => window.removeEventListener('beforeunload', prevent); }, [guarded]);
   const saved = useCallback((r: SettingsRecord) => { client.setQueryData(['system-settings'], r); void client.invalidateQueries({ queryKey: ['activity'] }); }, [client]);
-  const completed = useCallback(() => { for (const key of ['bins', 'trash-bins', 'collections', 'schemas', 'activity', 'system-info', 'search', 'search-index']) void client.invalidateQueries({ queryKey: [key] }); }, [client]);
+  const completed = useCallback(() => { for (const key of ['bins', 'trash-bins', 'collections', 'schemas', 'templates', 'activity', 'system-info', 'search', 'search-index']) void client.invalidateQueries({ queryKey: [key] }); }, [client]);
   return <section className="settings-page"><header className="hero bins-hero"><div><span className="eyebrow">系统管理</span><h1>设置</h1><p>检查状态，设置新建默认值，导入 JSON 或迁移业务备份。</p></div></header>
     <section className="panel system-info-panel"><h2>系统信息</h2><button className="secondary-button" disabled={info.isFetching} onClick={() => void info.refetch()}>刷新系统信息</button>
       {info.isPending && <p role="status">正在加载系统信息…</p>}{info.isError && <p className="detail-error" role="alert">{info.error.message}<button className="secondary-button" onClick={() => void info.refetch()}>重试系统信息</button></p>}

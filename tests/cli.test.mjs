@@ -149,3 +149,52 @@ test('cli reports missing configuration clearly', async () => {
   assert.equal(result.code, 2);
   assert.match(result.stderr, /JSONBIN_URL/);
 });
+
+test('cli 布尔选项不吞位置参数、--slug 生效、严格校验正整数与隐藏文件名及 --token 提示', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'jsonbin-cli-sec-'));
+
+  // 1. 布尔选项前置不吞位置参数：--slug 在前仍能拿到 target，且按 slug 路由解析
+  const slugRes = await app.fetch(new Request(`${origin}/api/v1/bins`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Slug Flag Test', slug: 'cli-flag-slug', value: { flag: true } }),
+  }), env);
+  assert.equal(slugRes.status, 201);
+  const slugBin = await slugRes.json();
+
+  const pulledWithLeadingFlag = await cli(['pull', '--slug', 'cli-flag-slug']);
+  assert.equal(pulledWithLeadingFlag.code, 0, pulledWithLeadingFlag.stderr);
+  assert.deepEqual(JSON.parse(pulledWithLeadingFlag.stdout), { flag: true });
+
+  // 显式 --slug 对 UUID 形态的目标强制走 /b/<slug> 而非 /bins/<id>（因此返回 404）
+  const forcedSlug = await cli(['pull', '--slug', slugBin.meta.id]);
+  assert.equal(forcedSlug.code, 2);
+  assert.match(forcedSlug.stderr, /404/);
+
+  // 2. --version 缺参或非正整数必须报错，绝不误发 v1
+  const missingVer = await cli(['publish', slugBin.meta.id, '--version']);
+  assert.equal(missingVer.code, 2);
+  const zeroVer = await cli(['publish', slugBin.meta.id, '--version', '0']);
+  assert.equal(zeroVer.code, 2);
+  assert.match(zeroVer.stderr, /正整数/);
+  const badLimit = await cli(['list', '--limit', 'abc']);
+  assert.equal(badLimit.code, 2);
+  assert.match(badLimit.stderr, /正整数/);
+
+  // 3. 隐藏文件 .env 不因去扩展名产生空名称
+  const envFile = join(dir, '.env');
+  await writeFile(envFile, JSON.stringify({ SECRET: 'ok' }));
+  const pushedHidden = await cli(['push', envFile]);
+  assert.equal(pushedHidden.code, 0, pushedHidden.stderr);
+  assert.match(pushedHidden.stdout, /名称“\.env”/);
+
+  // 4. 非法 URL 协议/路径被拒绝
+  const badUrl = await cli(['whoami', '--url', 'file:///etc/passwd']);
+  assert.equal(badUrl.code, 2);
+  assert.match(badUrl.stderr, /无效的实例地址/);
+
+  // 5. 使用 --token 时仍兼容执行，但向 stderr 提示优先改用环境变量
+  const withTokenFlag = await cli(['whoami', '--token', token]);
+  assert.equal(withTokenFlag.code, 0);
+  assert.match(withTokenFlag.stderr, /JSONBIN_TOKEN/);
+});

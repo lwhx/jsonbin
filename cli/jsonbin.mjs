@@ -1,22 +1,23 @@
 #!/usr/bin/env node
 /**
- * JSONBin CLI — zero-dependency client for the /api/v1 HTTP API.
+ * JSONBin CLI — 面向 /api/v1 HTTP API 的零依赖命令行客户端。
  *
- * Configuration (flags override environment):
- *   --url <origin>    or JSONBIN_URL    e.g. https://js.gnn.im
- *   --token <token>   or JSONBIN_TOKEN  an API key (jb_live_...)
- *   --slug            treat <target> as a slug alias instead of an id
+ * 配置（命令行选项覆盖环境变量）：
+ *   --url <origin>    或 JSONBIN_URL    例如 https://js.gnn.im
+ *   --token <token>   或 JSONBIN_TOKEN  API Key（jb_live_...，推荐通过环境变量传入）
+ *   --slug            将 <target> 按 slug 别名解析而非 UUID
  *
- * Commands:
- *   whoami                              verify credentials against the instance
- *   list [--limit N]                    table of bins (id, version, updated, name)
- *   pull <target> [--published] [-o f]  fetch current (or published) JSON
+ * 命令：
+ *   whoami                              验证当前凭据
+ *   list [--limit N]                    列出数据仓
+ *   pull <target> [--published] [-o f]  拉取当前或已发布 JSON
  *   push <file> [--target t] [--name n] [--create] [--force]
- *                                       create or conditionally update a bin
- *   diff <file> <target>                deep-compare local JSON with remote
- *   publish <target> [--version n]      publish the current (or given) version
+ *                                       创建或条件更新数据仓
+ *   diff <file> <target>                深度对比本地与远端 JSON
+ *   publish <target> [--version n]      发布当前或指定版本
  */
 import { readFile, writeFile } from "node:fs/promises";
+import { parseArgs as nodeParseArgs } from "node:util";
 
 const USAGE = `用法: jsonbin <command> [options]
 
@@ -31,9 +32,11 @@ const USAGE = `用法: jsonbin <command> [options]
 
 通用选项:
   --url <origin>      实例地址（或 JSONBIN_URL）
-  --token <token>     API Key（或 JSONBIN_TOKEN）
+  --token <token>     API Key（不推荐明文传参，请优先设置 JSONBIN_TOKEN 环境变量）
   --slug              目标按 slug 别名解析
   --help, -h          显示本帮助`;
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 class CliError extends Error {
   code;
@@ -43,28 +46,87 @@ function fail(message, code = 2) {
   throw new CliError(message, code);
 }
 
+/** 使用 Node 原生 util.parseArgs 显式区分布尔选项与带值选项，避免吞并位置参数。 */
 function parseArgs(argv) {
-  const positional = [];
-  const flags = {};
-  for (let index = 0; index < argv.length; index++) {
-    const value = argv[index];
-    if (value === "--help" || value === "-h") { flags.help = true; continue; }
-    if (value.startsWith("-")) {
-      const key = value.replace(/^-+/, "");
-      const next = argv[index + 1];
-      if (next !== undefined && !next.startsWith("-")) { flags[key] = next; index++; }
-      else flags[key] = true;
-    } else positional.push(value);
+  try {
+    const { values, positionals } = nodeParseArgs({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        help: { type: "boolean", short: "h" },
+        slug: { type: "boolean" },
+        published: { type: "boolean" },
+        create: { type: "boolean" },
+        force: { type: "boolean" },
+        url: { type: "string" },
+        token: { type: "string" },
+        limit: { type: "string" },
+        output: { type: "string", short: "o" },
+        target: { type: "string" },
+        name: { type: "string" },
+        version: { type: "string" },
+      },
+    });
+    return { positional: positionals, flags: values };
+  } catch (error) {
+    fail(`参数解析失败: ${error?.message ?? error}`);
   }
-  return { positional, flags };
+}
+
+/** 校验并规范化实例 Origin，仅允许无凭据/查询/路径后缀的 http 或 https 地址。 */
+function normalizeOrigin(rawOrigin) {
+  let parsed;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch {
+    fail(`无效的实例地址: ${rawOrigin}（需为规范的 http:// 或 https:// origin）`);
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    (parsed.pathname !== "/" && parsed.pathname !== "")
+  ) {
+    fail(`无效的实例地址: ${rawOrigin}（仅接受不含凭据与路径的 http:// 或 https:// origin）`);
+  }
+  return parsed.origin;
+}
+
+/** 严格校验正整数选项（用于 --limit 与 --version），防止空值或非法值误发错误请求。 */
+function parsePositiveInteger(raw, flagName) {
+  if (raw === undefined) return undefined;
+  const trimmed = String(raw).trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    fail(`选项 ${flagName} 必须是正整数，收到: ${raw}`);
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < 1) {
+    fail(`选项 ${flagName} 超出安全整数范围: ${raw}`);
+  }
+  return num;
+}
+
+/** 从本地文件路径推导默认数据仓名称，避免 .env 等隐藏文件去扩展名后变成空串。 */
+function defaultNameFromFile(file) {
+  const base = file.split(/[\\/]/).pop() ?? "";
+  const dotIndex = base.lastIndexOf(".");
+  const stripped = dotIndex > 0 ? base.slice(0, dotIndex) : base;
+  return stripped || base || "untitled";
 }
 
 function configuration(flags) {
-  const origin = (flags.url ?? process.env.JSONBIN_URL ?? "").replace(/\/+$/, "");
+  const rawOrigin = (flags.url ?? process.env.JSONBIN_URL ?? "").trim().replace(/\/+$/, "");
   const token = flags.token ?? process.env.JSONBIN_TOKEN ?? "";
-  if (!origin) fail("缺少实例地址：使用 --url 或设置 JSONBIN_URL");
-  if (!token) fail("缺少 API Key：使用 --token 或设置 JSONBIN_TOKEN");
-  return { origin, token };
+  if (!rawOrigin) fail("缺少实例地址：使用 --url 或设置 JSONBIN_URL");
+  if (!token) fail("缺少 API Key：设置 JSONBIN_TOKEN 环境变量（或使用 --token）");
+  if (flags.token !== undefined) {
+    process.stderr.write("jsonbin: 提示：通过 --token 传入凭据可能暴露在进程列表中，建议改用 JSONBIN_TOKEN 环境变量。\n");
+  }
+  const origin = normalizeOrigin(rawOrigin);
+  return { origin, token, slug: Boolean(flags.slug) };
 }
 
 async function api(origin, token, path, init = {}) {
@@ -72,6 +134,8 @@ async function api(origin, token, path, init = {}) {
   try {
     response = await fetch(`${origin}/api/v1${path}`, {
       ...init,
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
       headers: { Authorization: `Bearer ${token}`, ...(init.body ? { "Content-Type": "application/json" } : {}), ...init.headers },
     });
   } catch (error) {
@@ -95,7 +159,7 @@ async function readJson(response, context) {
 }
 
 async function resolveTarget(config, target, { published = false } = {}) {
-  const bySlug = config.slug || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target);
+  const bySlug = config.slug || !UUID_PATTERN.test(target);
   const base = bySlug ? `/b/${encodeURIComponent(target)}` : `/bins/${encodeURIComponent(target)}`;
   const response = await api(config.origin, config.token, published ? `${base}/published` : base);
   const body = await readJson(response, "读取数据仓");
@@ -148,9 +212,10 @@ async function main() {
   }
 
   if (command === "list") {
+    const limit = parsePositiveInteger(flags.limit, "--limit") ?? 50;
     const response = await api(config.origin, config.token, "/bins");
     const body = await readJson(response, "列出数据仓");
-    const items = body.items.slice(0, Number(flags.limit) > 0 ? Number(flags.limit) : 50);
+    const items = body.items.slice(0, limit);
     if (!items.length) { console.log("（没有数据仓）"); return; }
     for (const item of items) {
       console.log(`${item.id}  v${String(item.currentVersion).padStart(3)}  ${item.updatedAt.slice(0, 19).replace("T", " ")}  ${item.name}`);
@@ -164,7 +229,7 @@ async function main() {
     if (!target) fail("用法: jsonbin pull <id|slug> [--published] [-o 文件]");
     const { value } = await resolveTarget(config, target, { published: flags.published === true });
     const text = JSON.stringify(value, null, 2) + "\n";
-    if (typeof flags.o === "string") { await writeFile(flags.o, text, "utf8"); console.log(`已写入 ${flags.o}`); }
+    if (typeof flags.output === "string") { await writeFile(flags.output, text, "utf8"); console.log(`已写入 ${flags.output}`); }
     else process.stdout.write(text);
     return;
   }
@@ -173,7 +238,7 @@ async function main() {
     const file = rest[0];
     if (!file) fail("用法: jsonbin push <文件> [--target id|slug] [--name 名称] [--create] [--force]");
     const value = await readLocalFile(file);
-    const name = typeof flags.name === "string" ? flags.name : file.split(/[\\/]/).pop().replace(/\.[^.]*$/, "");
+    const name = typeof flags.name === "string" ? flags.name : defaultNameFromFile(file);
 
     if (flags.create || !flags.target) {
       const response = await api(config.origin, config.token, "/bins", { method: "POST", body: JSON.stringify({ name, value }) });
@@ -185,7 +250,7 @@ async function main() {
     const target = await resolveTarget(config, flags.target);
     let etag = target.etag;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await api(config.origin, config.token, `/bins/${target.id}`, {
+      const response = await api(config.origin, config.token, `/bins/${encodeURIComponent(target.id)}`, {
         method: "PUT", headers: { "If-Match": etag }, body: JSON.stringify({ value }),
       });
       if (response.status === 412 && attempt === 0 && flags.force === true) {
@@ -217,10 +282,10 @@ async function main() {
   if (command === "publish") {
     const target = rest[0];
     if (!target) fail("用法: jsonbin publish <id|slug> [--version N]");
+    const version = parsePositiveInteger(flags.version, "--version");
     const current = await resolveTarget(config, target);
-    const version = Number(flags.version) > 0 ? Number(flags.version) : undefined;
-    const response = await api(config.origin, config.token, `/bins/${current.id}/publish`, {
-      method: "POST", headers: { "If-Match": current.etag }, body: JSON.stringify(version ? { version } : {}),
+    const response = await api(config.origin, config.token, `/bins/${encodeURIComponent(current.id)}/publish`, {
+      method: "POST", headers: { "If-Match": current.etag }, body: JSON.stringify(version !== undefined ? { version } : {}),
     });
     const body = await readJson(response, "发布版本");
     console.log(`已发布 ${current.id} 的 v${body.meta.publishedVersion}（当前 v${body.meta.currentVersion}）`);

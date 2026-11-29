@@ -51,11 +51,11 @@ test('R2 ETag inventory invalidates stale snapshots even when a metadata update 
 });
 test('CRUD collection detach trash restoration and permanent purge maintain disposable resource indexes', async () => {
   const c = await create('/collections', { name: '清理集合戊' }), b = await create('/bins', { name: '清理数据戊', collectionId: c.meta.id, value: null });
-  assert.equal(await h.env.CACHE.get('idx:slug:' + c.meta.slug), c.meta.id);
+  assert.equal(await h.env.CACHE.get('idx:collection-slug:' + c.meta.slug), c.meta.id);
   const edited = await h.request('/bins/' + b.meta.id + '/meta', { method: 'PATCH', headers: { 'If-Match': b.etag }, value: { name: '更新数据戊' } }); assert.equal(edited.status, 200);
   assert.equal(JSON.parse(await h.env.CACHE.get('idx:bin:' + b.meta.id)).name, '更新数据戊');
   assert.equal((await h.request('/collections/' + c.meta.id, { method: 'DELETE', headers: { 'If-Match': c.etag } })).status, 200);
-  assert.equal(await h.env.CACHE.get('idx:collection:' + c.meta.id), null); assert.equal(await h.env.CACHE.get('idx:slug:' + c.meta.slug), null); assert.equal(JSON.parse(await h.env.CACHE.get('idx:bin:' + b.meta.id)).collectionId, null);
+  assert.equal(await h.env.CACHE.get('idx:collection:' + c.meta.id), null); assert.equal(await h.env.CACHE.get('idx:collection-slug:' + c.meta.slug), null); assert.equal(JSON.parse(await h.env.CACHE.get('idx:bin:' + b.meta.id)).collectionId, null);
   let current = await (await h.request('/bins/' + b.meta.id)).json(); await h.request('/bins/' + b.meta.id, { method: 'DELETE', headers: { 'If-Match': current.etag } });
   assert.equal(await h.env.CACHE.get('idx:bin:' + b.meta.id), null); assert.equal((await search('更新数据戊')).items.length, 0);
   let trash = (await (await h.request('/trash/bins')).json()).items.find(item => item.meta.id === b.meta.id);

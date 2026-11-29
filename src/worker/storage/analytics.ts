@@ -86,6 +86,11 @@ const KNOWN_ROUTES = new Set([
   "/bins/:id/value",
   "/bins/:id/value/*",
   "/bins/:id/versions",
+  "/bins/:id/versions/stats",
+  "/bins/:id/versions/policy",
+  "/bins/:id/versions/prune",
+  "/bins/:id/versions/prune/preview",
+  "/bins/:id/versions/prune/resume",
   "/bins/:id/versions/:version",
   "/bins/:id/versions/:version/restore",
   "/bins/batch",
@@ -271,11 +276,11 @@ export async function recordAnalytics(env: Env, dp: AnalyticsDataPoint): Promise
 /**
  * Fetch and aggregate analytics across the requested time range.
  */
-export async function queryAnalytics(env: Env, hours = 24) {
+export async function queryAnalytics(env: Env, hours = 24, nowMs = Date.now()) {
   const cache = env.CACHE;
   if (!cache) {
     return {
-      overview: { totalRequests: 0, successRate: 1, avgDurationMs: 0, p95DurationMs: 0, count4xx: 0, count5xx: 0, count429: 0 },
+      overview: { totalRequests: 0, successRate: 100, avgDurationMs: 0, p95DurationMs: 0, count4xx: 0, count5xx: 0, count429: 0 },
       endpoints: [],
       statuses: [],
       keys: [],
@@ -284,7 +289,7 @@ export async function queryAnalytics(env: Env, hours = 24) {
     };
   }
 
-  const now = Date.now();
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   const bucketKeys: string[] = [];
   for (let i = 0; i < hours; i++) {
     const d = new Date(now - i * 3600000);

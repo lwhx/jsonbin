@@ -55,9 +55,11 @@ export async function claimBinAlias(bucket: R2Bucket, record: BinAliasRecord): P
  * racing in between loses the CAS and keeps its own alias, and the final delete
  * can then only remove an alias that still names this bin.
  */
-export async function releaseBinAlias(bucket: R2Bucket, slug: string, binId: string): Promise<void> {
+export async function releaseBinAlias(bucket: R2Bucket, slug: string, binId: string, lifecycleId?: string): Promise<void> {
   const alias = await readBinAlias(bucket, slug);
   if (!alias || alias.value.binId !== binId) return;
+  // 若指定了 lifecycleId，则仅释放同一生命周期的别名，防止清理旧生命周期时误删已恢复或新接管的别名
+  if (lifecycleId && alias.value.lifecycleId && alias.value.lifecycleId !== lifecycleId) return;
   const converged = await rewriteBinAlias(bucket, alias.value, alias.etag);
   if (!converged) return;
   await bucket.delete(binAliasKey(slug)).catch(() => {});

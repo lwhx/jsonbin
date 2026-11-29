@@ -1,7 +1,7 @@
 import { syncSearchResource } from './search';
 import { isImportMarker } from '../../shared/backup.ts';
 import { getJson, listJsonObjects, putJson, requireDataBucket } from "./r2";
-import { binMetaKey, legacyTrashKey, isExpired, normalizeEtag, type StoredBinMeta } from "./bin-state";
+import { binMetaKey, binVersionSequenceKey, legacyTrashKey, isExpired, normalizeEtag, type StoredBinMeta } from "./bin-state";
 import { getBin, type BinMeta } from "./bins";
 import { createBinAlias, readBinAlias, reconcileBinAliasToCanonical, releaseBinAlias, rewriteBinAlias, type BinAliasRecord } from "./bin-alias";
 import { assertBoundSchema } from "./schemas";
@@ -32,7 +32,7 @@ export async function listTrash(env: Env): Promise<TrashRecord[]> {
   // records; only genuine candidates (tombstones, expiry, purging) pay the
   // authoritative re-read that produces the fresh ETag trash responses need.
   const candidates = canonical.filter(meta =>
-    isImportMarker(meta) || meta.purgeState || meta.deletedAt || isExpired(meta, Date.now()),
+    isImportMarker(meta) || meta.purgeState === "purging" || Boolean(meta.deletedAt && meta.purgeState !== "purged") || (!meta.purgeState && isExpired(meta, Date.now())),
   ).map(meta => meta.id);
   const ids = new Set([...candidates, ...legacy.map(meta => meta.id)]);
   const records = await Promise.all([...ids].map(id => readTrash(env, id)));
@@ -127,7 +127,8 @@ async function removeContents(bucket: R2Bucket, id: string) {
     if (page.objects.length) await bucket.delete(page.objects.map(object => object.key));
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
-  await bucket.delete(legacyTrashKey(id));
+  // 永久清除时连同历史版本号高水位记录一并删除，避免在 R2 留下孤儿文件；还原活跃 Bin 时保留高水位防版本复用
+  await bucket.delete([legacyTrashKey(id), binVersionSequenceKey(id)]);
 }
 
 export async function purgeTrashBin(env: Env, id: string, expectedEtag: string, onCommitted?: () => Promise<void>) {
@@ -136,7 +137,7 @@ export async function purgeTrashBin(env: Env, id: string, expectedEtag: string, 
   if (canonical && !isImportMarker(canonical.value) && canonical.value.purgeState === "purged") {
     await syncSearchResource(env, 'bin', id, canonical.value);
     await removeContents(bucket, id);
-    return { ok: true };
+    return { ok: true, alreadyPurged: true };
   }
   const current = await writableTrash(env, id, expectedEtag);
   if (!current) return null;
@@ -149,7 +150,7 @@ export async function purgeTrashBin(env: Env, id: string, expectedEtag: string, 
   }
   // Only the permanent purging state permits physical deletion. Restore cannot win after this CAS.
   if (current.meta.slug) {
-    await releaseBinAlias(bucket, current.meta.slug, id);
+    await releaseBinAlias(bucket, current.meta.slug, id, current.meta.lifecycleId);
   }
   await syncSearchResource(env, 'bin', id, current.meta);
   await removeContents(bucket, id);
@@ -157,7 +158,7 @@ export async function purgeTrashBin(env: Env, id: string, expectedEtag: string, 
     { onlyIf: { etagMatches: normalizeEtag(etag) } });
   if (!written) { const latest = await getJson<StoredBinMeta>(bucket, binMetaKey(id)); if (!latest || isImportMarker(latest.value) || latest.value.purgeState !== "purged") throw new Error("etag_conflict"); }
   if (written) { try { await onCommitted?.(); } catch { console.error("activity_notification_failed"); } }
-  return { ok: true };
+  return { ok: true, alreadyPurged: !written };
 }
 
 // Cron does not determine accessibility: all normal storage reads check the deadline.
@@ -167,11 +168,13 @@ export async function sweepBins(env: Env, now = Date.now(), onTransition?: (even
   const result = { expired: 0, purged: 0, conflicts: 0, failed: 0 };
   for (const item of items) {
     if (isImportMarker(item)) continue;
-    if (!item.purgeState && (item.deletedAt || !isExpired(item, now))) continue;
+    // 已永久删除的墓碑不再重跑清理流程，仅续跑 purging 状态或到期未归档记录
+    if (item.purgeState === "purged") continue;
+    if (item.purgeState !== "purging" && (item.deletedAt || !isExpired(item, now))) continue;
     try {
       const current = await getJson<StoredBinMeta>(bucket, binMetaKey(item.id));
-      if (!current || isImportMarker(current.value)) continue;
-      if (current.value.purgeState) {
+      if (!current || isImportMarker(current.value) || current.value.purgeState === "purged") continue;
+      if (current.value.purgeState === "purging") {
         await purgeTrashBin(env, item.id, current.etag, () => onTransition?.({ action: "bin.purged", id: item.id }) ?? Promise.resolve()); result.purged++;
       } else if (!current.value.deletedAt && isExpired(current.value, now)) {
         const deleted: BinMeta = { ...current.value, deletedAt: current.value.expiresAt!, deletionReason: "expired" };
@@ -184,6 +187,25 @@ export async function sweepBins(env: Env, now = Date.now(), onTransition?: (even
       }
     } catch { result.failed++; }
   }
+  // 清理已被规范活跃记录或永久清除墓碑覆盖的遗留 trash/bins/ 归档文件，避免重跑完整 purgeTrashBin 流程
+  let legacyCursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix: "trash/bins/", cursor: legacyCursor, limit: 1000 });
+    for (const obj of page.objects) {
+      const match = /^trash\/bins\/([^/]+)\/meta\.json$/.exec(obj.key);
+      if (!match) continue;
+      try {
+        const canonical = await getJson<StoredBinMeta>(bucket, binMetaKey(match[1]));
+        if (canonical && !isImportMarker(canonical.value) &&
+            (canonical.value.purgeState === "purged" || (!canonical.value.deletedAt && !isExpired(canonical.value, now)))) {
+          await bucket.delete(obj.key);
+        }
+      } catch {
+        result.failed++;
+      }
+    }
+    legacyCursor = page.truncated ? page.cursor : undefined;
+  } while (legacyCursor);
   if (result.failed) throw new Error(`bin_sweep_failed:${result.failed}`);
   return result;
 }

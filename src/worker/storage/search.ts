@@ -64,7 +64,15 @@ async function readRow(env: Env, type: SearchKind, id: string): Promise<IndexRow
  * Callers that just wrote (or tombstoned) the metadata SHOULD pass it as
  * `known`: the sync then costs no extra R2 read of data it already holds.
  */
-export async function syncSearchResource(env: Env, type: SearchKind, id: string, known?: StoredBinMeta | CollectionMeta | SchemaMeta): Promise<boolean> {
+const slugIndexKey = (type: 'bin' | 'collection', slug: string) => `idx:${type}-slug:${slug}`;
+
+export async function syncSearchResource(
+  env: Env,
+  type: SearchKind,
+  id: string,
+  known?: StoredBinMeta | CollectionMeta | SchemaMeta,
+  previousSlug?: string | null,
+): Promise<boolean> {
   if (!env.CACHE) return false;
   try {
     const stored = known !== undefined
@@ -74,10 +82,24 @@ export async function syncSearchResource(env: Env, type: SearchKind, id: string,
     if (row) await env.CACHE.put(indexKey(type, id), JSON.stringify(row));
     else await env.CACHE.delete(indexKey(type, id));
     if (type === 'collection' || type === 'bin') {
-      // A gone/inactive row still names the slug it used to own: reuse the
-      // snapshot already in hand instead of re-reading the metadata.
+      // 若修改或清空 slug，清理旧 slug 对应的 KV 键（仅当仍归属本 ID 时删除）
+      if (previousSlug && previousSlug !== row?.slug) {
+        const oldKey = slugIndexKey(type, previousSlug);
+        const currentOwner = await env.CACHE.get(oldKey);
+        if (currentOwner === id) await env.CACHE.delete(oldKey);
+      }
+      // 拆分为按类型隔离的 slug 键，避免 bin slug 与 collection slug 互相覆盖
       const slug = row?.slug ?? (stored && !isImportMarker(stored.value) ? (stored.value as BinMeta).slug : undefined);
-      if (slug) { if (row) await env.CACHE.put(`idx:slug:${slug}`, id); else await env.CACHE.delete(`idx:slug:${slug}`); }
+      if (slug) {
+        const key = slugIndexKey(type, slug);
+        if (row) {
+          await env.CACHE.put(key, id);
+        } else {
+          // 删除前校验当前归属，防止误删已被其他活跃资源接管的 slug
+          const currentOwner = await env.CACHE.get(key);
+          if (currentOwner === id) await env.CACHE.delete(key);
+        }
+      }
     }
     return true;
   } catch { console.error('search_index_sync_failed'); return false; }
@@ -136,18 +158,20 @@ export async function rebuildSearchIndex(env: Env): Promise<SearchIndexStatus> {
   try {
     for (const row of rows) {
       await env.CACHE.put(indexKey(row.type, row.id), JSON.stringify(row));
-      if (row.slug) await env.CACHE.put(`idx:slug:${row.slug}`, row.id);
+      if (row.slug && (row.type === 'bin' || row.type === 'collection')) {
+        await env.CACHE.put(slugIndexKey(row.type, row.slug), row.id);
+      }
     }
   } catch { throw new SystemError(503, 'search_index_unavailable'); }
   const expected = new Set(rows.map(row => indexKey(row.type, row.id)));
-  for (const row of rows) if (row.slug) expected.add(`idx:slug:${row.slug}`);
-  // Remove abandoned derived rows, including ones whose R2 object was removed.
+  for (const row of rows) if (row.slug && (row.type === 'bin' || row.type === 'collection')) expected.add(slugIndexKey(row.type, row.slug));
+  // Remove abandoned derived rows, including ones whose R2 object was removed (and legacy idx:slug:* keys).
   let cursor: string | undefined, scanned = 0, removed = 0;
   do {
     const page = await env.CACHE.list({ prefix: 'idx:', cursor, limit: 1000 });
     scanned += page.keys.length;
     if (scanned > MAX_OBJECTS) throw new SystemError(503, 'search_limit_exceeded');
-    for (const key of page.keys) if (/^idx:(bin|collection|schema|slug):/.test(key.name) && !expected.has(key.name)) {
+    for (const key of page.keys) if (/^idx:(bin|collection|schema|slug|bin-slug|collection-slug):/.test(key.name) && !expected.has(key.name)) {
       if (removed === 200) throw new SystemError(503, 'search_cleanup_limit_exceeded');
       await env.CACHE.delete(key.name); removed++;
     }
@@ -185,35 +209,67 @@ export async function searchResources(env: Env, query: SearchQuery): Promise<Sea
       after = cursor.after;
     } catch (error) { if (error instanceof SystemError) throw error; throw new SystemError(400, 'invalid_query'); }
   }
-  const collections = new Map(rows.filter(row => row.type === 'collection').map(row => [row.id, row]));
+  // 仅允许受限 API Key 看到其已授权集合的名称，防止通过 bin 搜索泄露未授权集合名
+  const canViewCollection = (collectionId: string) =>
+    !query.authorize || query.authorize({ type: 'collection', id: collectionId, collectionId: null });
+  const collections = new Map(
+    rows.filter(row => row.type === 'collection' && canViewCollection(row.id)).map(row => [row.id, row]),
+  );
   // Key-based continuation survives a missing snapshot whose new R2 scan omits
   // newly expired rows, without shifting offsets and skipping live resources.
   const ordered = [...rows].sort((a, b) => `${a.type}:${a.id}`.localeCompare(`${b.type}:${b.id}`));
   const items: SearchItem[] = []; let nextCursor: string | null = null;
   let last = after;
-  for (let i = 0; i < ordered.length; i++) {
-    const candidate = ordered[i];
+  const normalizedQ = normalize(query.q);
+  const collectionCache = new Map<string, SearchItem | null>();
+  const eligibleCandidates = ordered.filter(candidate => {
     const position = `${candidate.type}:${candidate.id}`;
-    if (position.localeCompare(after) <= 0) continue;
-    if (query.type !== 'all' && candidate.type !== query.type) continue;
+    if (position.localeCompare(after) <= 0) return false;
+    if (query.type !== 'all' && candidate.type !== query.type) return false;
     // Unauthorized candidates must never match, read or become a cursor
     // position (F19): filter before any scan work or page accounting.
-    if (query.authorize && !query.authorize({ type: candidate.type, id: candidate.id, collectionId: candidate.collectionId ?? null })) continue;
-    if (!matches(candidate, normalize(query.q), collections)) continue;
-    const current = await readRow(env, candidate.type, candidate.id);
-    if (!current) continue;
-    const currentCollections = new Map<string, SearchItem>();
-    if (current.collectionId) {
-      const collection = await readRow(env, 'collection', current.collectionId);
-      if (collection) { currentCollections.set(collection.id, collection); current.collectionName = collection.name; }
+    if (query.authorize && !query.authorize({ type: candidate.type, id: candidate.id, collectionId: candidate.collectionId ?? null })) return false;
+    return matches(candidate, normalizedQ, collections);
+  });
+
+  // 按小批次并发回源核验，消除高命中时的 N+1 串行延迟
+  const BATCH_SIZE = 8;
+  for (let offset = 0; offset < eligibleCandidates.length; offset += BATCH_SIZE) {
+    const batch = eligibleCandidates.slice(offset, offset + BATCH_SIZE);
+    const liveRows = await Promise.all(batch.map(candidate => readRow(env, candidate.type, candidate.id)));
+    const neededCollections = new Set<string>();
+    for (const current of liveRows) {
+      if (current?.collectionId && canViewCollection(current.collectionId) && !collectionCache.has(current.collectionId)) {
+        neededCollections.add(current.collectionId);
+      }
     }
-    // Re-check with the canonical row: the authoritative collectionId decides
-    // collection grants the inventory snapshot may have missed.
-    if (query.authorize && !query.authorize({ type: current.type, id: current.id, collectionId: current.collectionId ?? null })) continue;
-    if (!matches(current, normalize(query.q), currentCollections)) continue;
-    if (items.length === query.limit) { nextCursor = btoa(JSON.stringify({ after: last, inventory: source.hash, query: queryHash })); break; }
-    const { slug: _slug, ...item } = current;
-    items.push(item); last = position;
+    if (neededCollections.size > 0) {
+      const ids = [...neededCollections];
+      const fetched = await Promise.all(ids.map(cid => readRow(env, 'collection', cid)));
+      for (let j = 0; j < ids.length; j++) collectionCache.set(ids[j], fetched[j]);
+    }
+
+    for (let j = 0; j < batch.length; j++) {
+      const candidate = batch[j];
+      const current = liveRows[j];
+      if (!current) continue;
+      const position = `${candidate.type}:${candidate.id}`;
+      const currentCollections = new Map<string, SearchItem>();
+      if (current.collectionId && canViewCollection(current.collectionId)) {
+        const collection = collectionCache.get(current.collectionId);
+        if (collection) { currentCollections.set(collection.id, collection); current.collectionName = collection.name; }
+      }
+      // Re-check with the canonical row: the authoritative collectionId decides
+      // collection grants the inventory snapshot may have missed.
+      if (query.authorize && !query.authorize({ type: current.type, id: current.id, collectionId: current.collectionId ?? null })) continue;
+      if (!matches(current, normalizedQ, currentCollections)) continue;
+      if (items.length === query.limit) {
+        nextCursor = btoa(JSON.stringify({ after: last, inventory: source.hash, query: queryHash }));
+        return { items, nextCursor, source: snapshot ? 'kv' : 'r2' };
+      }
+      const { slug: _slug, ...item } = current;
+      items.push(item); last = position;
+    }
   }
   return { items, nextCursor, source: snapshot ? 'kv' : 'r2' };
 }

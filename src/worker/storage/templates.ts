@@ -1,6 +1,5 @@
-import { requireDataBucket } from "./r2";
-import { getJson, putJson } from "./r2";
-import { isImportMarker } from "../../shared/backup.ts";
+import { requireDataBucket, getJson, putJson, listJsonObjects } from "./r2";
+import { assertBytes, isImportMarker, MAX_VALUE_BYTES, validateBusinessValue } from "../../shared/backup.ts";
 import { SchemaError, assertSchemaValue } from "../validation/schema";
 import { getSchema, assertBoundSchema } from "./schemas";
 import { normalizeEtag } from "./bin-state";
@@ -47,26 +46,15 @@ export async function getTemplate(env: Env, id: string): Promise<TemplateRecord 
   return {
     meta,
     value,
-    etag: metaObj.etag,
+    etag: metaObj.httpEtag,
   };
 }
 
 export async function listTemplates(env: Env): Promise<TemplateMeta[]> {
-  const bucket = requireDataBucket(env);
-  const list: TemplateMeta[] = [];
-  let cursor: string | undefined;
-
-  do {
-    const page = await bucket.list({ prefix: "templates/", cursor, limit: 1000 });
-    const metaKeys = page.objects.map(o => o.key).filter(k => k.endsWith("/meta.json"));
-    for (const k of metaKeys) {
-      const stored = await getJson<TemplateMeta>(bucket, k);
-      if (stored?.value && !isImportMarker(stored.value) && !stored.value.deletedAt) list.push(stored.value);
-    }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
-
-  return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const items = await listJsonObjects<TemplateMeta>(requireDataBucket(env), "templates/");
+  return items
+    .filter(item => item && !isImportMarker(item) && !item.deletedAt)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 export async function createTemplate(
@@ -81,6 +69,9 @@ export async function createTemplate(
   },
 ): Promise<TemplateRecord> {
   const bucket = requireDataBucket(env);
+  // 与 Bin 保持一致的业务 JSON 深度（<=64）与体积（<=1 MiB）预算，避免导出备份校验失败
+  validateBusinessValue(input.value);
+  assertBytes(input.value, MAX_VALUE_BYTES);
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
@@ -116,7 +107,7 @@ export async function createTemplate(
   return {
     meta,
     value: input.value,
-    etag: metaObject.etag,
+    etag: metaObject.httpEtag,
   };
 }
 
@@ -157,13 +148,17 @@ export async function updateTemplate(
 ): Promise<TemplateRecord> {
   const current = await getTemplate(env, id);
   if (!current) throw new Error("not_found");
-  if (ifMatch && current.etag !== ifMatch && `"${current.etag}"` !== ifMatch && current.etag !== `"${ifMatch}"`) {
+  if (ifMatch && normalizeEtag(current.etag) !== normalizeEtag(ifMatch)) {
     throw new Error("etag_conflict");
   }
 
   const bucket = requireDataBucket(env);
   const now = new Date().toISOString();
   const nextValue = input.value !== undefined ? input.value : current.value;
+  if (input.value !== undefined) {
+    validateBusinessValue(nextValue);
+    assertBytes(nextValue, MAX_VALUE_BYTES);
+  }
 
   let schemaId = current.meta.schemaId;
   let schemaRevision = current.meta.schemaRevision;
@@ -225,7 +220,7 @@ export async function updateTemplate(
 export async function deleteTemplate(env: Env, id: string, ifMatch?: string): Promise<{ ok: true }> {
   const current = await getTemplate(env, id);
   if (!current) throw new Error("not_found");
-  if (ifMatch && current.etag !== ifMatch && `"${current.etag}"` !== ifMatch && current.etag !== `"${ifMatch}"`) {
+  if (ifMatch && normalizeEtag(current.etag) !== normalizeEtag(ifMatch)) {
     throw new Error("etag_conflict");
   }
 
@@ -237,9 +232,13 @@ export async function deleteTemplate(env: Env, id: string, ifMatch?: string): Pr
   }, { onlyIf: { etagMatches: normalizeEtag(current.etag) } });
   if (!tombstoned) throw new Error("etag_conflict");
 
-  for (let v = 1; v <= current.meta.currentVersion; v++) {
-    await bucket.delete(templateVersionKey(id, v)).catch(() => {});
-  }
+  // 遍历前缀批量删除全部版本文件（含并发 CAS 失败遗留的高版本号孤儿文件）
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix: `templates/${id}/versions/`, cursor, limit: 1000 });
+    if (page.objects.length) await bucket.delete(page.objects.map(o => o.key)).catch(() => {});
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
   await bucket.delete(templateMetaKey(id));
   return { ok: true };
 }

@@ -8,6 +8,7 @@ interface Env {
   KEY_USAGE_CONSUMER_ENABLED?: string;
   KEY_USAGE_EVENTS_QUEUE?: Queue<import('./storage/key-usage-queue').QueuedKeyUsageEvent>;
   KEY_USAGE_DLQ_ARCHIVE?: R2Bucket;
+  WEBHOOK_ALLOW_PRIVATE_URLS?: string;
 
   APP_ORIGIN?: string;
   ADMIN_USERNAME?: string;

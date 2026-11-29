@@ -121,6 +121,50 @@ test('P24b permanent counter fault retries individual messages without ACK', asy
   assert.equal(retries, 1);
 });
 
+test('P24b permanent DO rejection (409/422) quarantines and ACKs without fruitless retries', async () => {
+  const e = event();
+  const quarantined = [];
+  let acks = 0, retries = 0;
+  const message = {
+    id: crypto.randomUUID(),
+    body: e,
+    ack() { acks++; },
+    retry() { retries++; },
+  };
+  const reject422 = {
+    idFromName: () => 'fake',
+    get: () => ({ fetch: async () => Response.json({ error: 'usage_event_out_of_window' }, { status: 422 }) }),
+  };
+  await consumeKeyUsageEvents({ queue: 'jsonbin-key-usage-events-staging', messages: [message] }, {
+    KEY_USAGE_COUNTER: reject422,
+    KEY_USAGE_DLQ_ARCHIVE: { async put(key, data) { quarantined.push([key, data]); } },
+  });
+  assert.equal(acks, 1);
+  assert.equal(retries, 0);
+  assert.equal(quarantined.length, 1);
+  assert.match(quarantined[0][0], /^internal\/key-usage-quarantine\/v1\//);
+  assert.deepEqual(JSON.parse(quarantined[0][1]), {
+    version: 1,
+    category: 'rejected_usage_event',
+    sourceQueue: 'jsonbin-key-usage-events-staging',
+  });
+  assert.equal(quarantined[0][1].includes(e.keyId), false);
+
+  // 未绑定归档桶时，确定性 409 也直接 ACK，避免无限重试污染 DLQ
+  let acksNoBucket = 0, retriesNoBucket = 0;
+  await consumeKeyUsageEvents({
+    queue: 'jsonbin-key-usage-events-staging',
+    messages: [{ id: crypto.randomUUID(), body: e, ack() { acksNoBucket++; }, retry() { retriesNoBucket++; } }],
+  }, {
+    KEY_USAGE_COUNTER: {
+      idFromName: () => 'fake',
+      get: () => ({ fetch: async () => Response.json({ error: 'usage_event_id_conflict' }, { status: 409 }) }),
+    },
+  });
+  assert.equal(acksNoBucket, 1);
+  assert.equal(retriesNoBucket, 0);
+});
+
 test('P24b malformed DLQ payload is quarantined without recording raw content', async () => {
   const writes = [];
   let acks = 0, retries = 0;

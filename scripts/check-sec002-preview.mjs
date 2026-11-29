@@ -3,8 +3,9 @@
  * SEC-002 read-only runtime smoke test for the isolated Cloudflare Worker Preview.
  * No sessions, API keys, secrets, POSTs, writes, or production API targets.
  */
+import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 export const SEC002_PREVIEW_ORIGIN = 'https://security-sec-002-api-key-public-rate-limits-jsonbin.whuil1213.workers.dev';
 
@@ -128,7 +129,20 @@ async function main() {
   if (!report.ok) process.exitCode = 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    const entry = realpathSync(process.argv[1]);
+    const self = realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === 'win32'
+      ? entry.toLowerCase() === self.toLowerCase()
+      : entry === self;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
   main().catch(error => {
     console.error('SEC-002 preview smoke failed: ' + String(error?.message || error).slice(0,200));
     process.exitCode = 1;

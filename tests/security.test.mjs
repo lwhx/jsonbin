@@ -11,7 +11,13 @@ function signedCookie(payload, secret = h.env.SESSION_SECRET) {
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   return `jsonbin_session=${encoded}.${createHmac('sha256', secret).update(encoded).digest('base64url')}`;
 }
-const validPayload = () => ({ id: 'local-admin', username: 'test', provider: 'password', exp: Math.floor(Date.now() / 1000) + 3600 });
+const validPayload = () => ({
+  id: 'local-admin',
+  username: 'test',
+  provider: 'password',
+  exp: Math.floor(Date.now() / 1000) + 3600,
+  cred: createHmac('sha256', h.env.SESSION_SECRET).update(`password-cred/v1\0${h.env.ADMIN_USERNAME}\0${h.env.ADMIN_PASSWORD}`).digest('base64url'),
+});
 
 test('malformed, noncanonical and tampered session cookies return 401 rather than 500', async () => {
   const token = h.cookie.split('=')[1];
@@ -51,9 +57,11 @@ test('HTTPS session cookies are HttpOnly, Secure, SameSite Lax and logout expire
   assert.equal(response.status, 200);
   const cookie = response.headers.get('set-cookie');
   for (const attribute of ['HttpOnly', 'Secure', 'SameSite=Lax', 'Path=/', 'Max-Age=1209600']) assert.ok(cookie.includes(attribute));
-  const logout = await h.request('/auth/logout', { method: 'POST', headers: { Origin: 'https://example.test' } });
+  const sessionCookie = cookie.split(';')[0];
+  const logout = await h.request('/auth/logout', { method: 'POST', headers: { Origin: 'https://example.test', Cookie: sessionCookie } });
   assert.equal(logout.status, 200);
   assert.match(logout.headers.get('set-cookie'), /Max-Age=0/);
+  assert.equal((await h.request('/auth/me', { headers: { Cookie: sessionCookie } })).status, 401);
 });
 
 test('unconfigured session signing disables login cleanly without a server error', async () => {
@@ -160,7 +168,8 @@ test('GitHub OAuth validates state and upstream identity before issuing a sessio
   const start = await h.request('/auth/github', {}, env);
   assert.equal(start.status, 302);
   const state = new URL(start.headers.get('location')).searchParams.get('state');
-  const stateCookie = start.headers.get('set-cookie').split(';')[0];
+  const setCookies = typeof start.headers.getSetCookie === 'function' ? start.headers.getSetCookie() : [start.headers.get('set-cookie')];
+  const stateCookie = setCookies.filter(Boolean).map(c => c.split(';')[0]).join('; ');
   assert.match(start.headers.get('set-cookie'), /HttpOnly/);
   assert.match(start.headers.get('set-cookie'), /Max-Age=600/);
   const previous = globalThis.fetch;

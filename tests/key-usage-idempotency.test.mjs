@@ -44,12 +44,13 @@ test('P24: internal SQLite RPC detects conflicting event IDs and stale/future re
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   });
   const timestamp = now(), day = timestamp.slice(0, 10), eventId = crypto.randomUUID();
-  assert.deepEqual(await (await post({ timestamp, eventId })).json(), { ok: true, deduplicated: false });
-  assert.deepEqual(await (await post({ timestamp, eventId })).json(), { ok: true, deduplicated: true });
+  assert.deepEqual(await (await post({ timestamp, eventId: eventId.toLowerCase() })).json(), { ok: true, deduplicated: false });
+  assert.deepEqual(await (await post({ timestamp, eventId: eventId.toLowerCase() })).json(), { ok: true, deduplicated: true });
+  assert.deepEqual(await (await post({ timestamp, eventId: eventId.toUpperCase() })).json(), { ok: true, deduplicated: true });
   assert.equal((await readKeyUsageShadow({ ...h.env, KEY_USAGE_DO_SHADOW: '1' }, KEY_ID, day)).count, 1);
 
   const anotherTimestamp = new Date(Date.parse(timestamp) - 1000).toISOString();
-  const conflict = await post({ timestamp: anotherTimestamp, eventId });
+  const conflict = await post({ timestamp: anotherTimestamp, eventId: eventId.toUpperCase() });
   assert.equal(conflict.status, 409, 'same UUID with altered payload cannot silently replace the original');
   assert.deepEqual(await conflict.json(), { error: 'usage_event_id_conflict' });
 

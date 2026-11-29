@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { getSchema, saveSchema, removeSchema, validateSample, SchemaApiError } from "./api";
@@ -19,7 +19,7 @@ export function SchemaDetailPage({ id, onBack, onSaved, onDeleted, onDirtyChange
   const [sample, setSample] = useState('{"title":"示例"}'), [result, setResult] = useState<ValidationResult | null>(null);
   const dirty = JSON.stringify(form) !== JSON.stringify(baseline ? fields(baseline) : initialForm);
   useEffect(() => { if (query.data && !dirty) { setBaseline(query.data); setForm(fields(query.data)); setResult(null); } }, [query.data]);
-  useEffect(() => { onDirtyChange(dirty || busy); }, [dirty, busy, onDirtyChange]);
+  useLayoutEffect(() => { onDirtyChange(dirty || busy); }, [dirty, busy, onDirtyChange]);
   useEffect(() => {
     if (!dirty) return;
     const prevent = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };

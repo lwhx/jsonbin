@@ -31,14 +31,21 @@ export async function putJson(
   });
 }
 
+const LIST_READ_CONCURRENCY = 16;
+
 export async function listJsonObjects<T>(bucket: R2Bucket, prefix: string) {
   const items: T[] = [];
   let cursor: string | undefined;
   do {
     const page = await bucket.list({ prefix, cursor, limit: 1000 });
-    const records = await Promise.all(page.objects.filter(object => object.key.endsWith("/meta.json"))
-      .map(object => getJson<T>(bucket, object.key)));
-    for (const record of records) if (record) items.push(record.value);
+    const metaObjects = page.objects.filter(object => object.key.endsWith("/meta.json"));
+    // 有界并发读取 R2 元数据对象，避免单页 1000 个并发 Promise 瞬时撑爆连接/内存
+    for (let i = 0; i < metaObjects.length; i += LIST_READ_CONCURRENCY) {
+      const records = await Promise.all(
+        metaObjects.slice(i, i + LIST_READ_CONCURRENCY).map(object => getJson<T>(bucket, object.key)),
+      );
+      for (const record of records) if (record) items.push(record.value);
+    }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return items;

@@ -3,7 +3,8 @@
  * Read-only Cloudflare Workers Builds diagnosis. No deployments, retries or
  * writes. Pass credentials only through CLOUDFLARE_API_TOKEN environment.
  */
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const accountPattern = /^[a-f0-9]{32}$/i;
 const buildPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -25,13 +26,16 @@ export function parseCloudflareBuild(source, accountId = '') {
   return { accountId: accountId.toLowerCase(), buildId: buildId.toLowerCase() };
 }
 
-/** Redaction is best effort: review all output before sharing it. */
+/** 尽力脱敏敏感凭据与令牌，分享日志前仍建议人工复核。 */
 export function redactBuildLine(value) {
   return String(value)
     .replace(/(\bauthorization\s*[:=]\s*Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
     .replace(/(\bBearer\s+)[a-z0-9._~+/-]{18,}/gi, '$1[REDACTED]')
-    .replace(/(\b(?:CLOUDFLARE_API_TOKEN|CF_API_TOKEN|ADMIN_PASSWORD|SESSION_SECRET|TOKEN_PEPPER|GITHUB_CLIENT_SECRET)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s]+)/gi, '$1[REDACTED]')
-    .replace(/("(?:access_token|refresh_token|password|secret|api_key)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"');
+    .replace(/\bjb_live_[a-z0-9._~+/-]{8,}/gi, '[REDACTED]')
+    .replace(/(https?:\/\/)([^\s/@"'<>:]+(?::[^\s/@"'<>]*)?)@/gi, '$1[REDACTED]@')
+    .replace(/([?&](?:token|access_token|api_key|apikey|secret|key|auth|password)=)[^&#\s"'<>]+/gi, '$1[REDACTED]')
+    .replace(/(\b(?:CLOUDFLARE_API_TOKEN|CF_API_TOKEN|ADMIN_PASSWORD|SESSION_SECRET|TOKEN_PEPPER|GITHUB_CLIENT_SECRET|JSONBIN_TOKEN|STAGING_PROBE_TOKEN|CF_ACCESS_CLIENT_SECRET)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s]+)/gi, '$1[REDACTED]')
+    .replace(/("(?:access_token|refresh_token|password|secret|api_key|token)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"');
 }
 
 export async function readCloudflareBuild({ accountId, buildId, token, fetchImpl = fetch, maxPages = 20 }) {
@@ -124,7 +128,20 @@ async function main() {
   for (const line of report.relevantLines) console.log(line);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    const entry = realpathSync(process.argv[1]);
+    const self = realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === 'win32'
+      ? entry.toLowerCase() === self.toLowerCase()
+      : entry === self;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
   main().catch(error => {
     console.error('Cloudflare diagnosis failed: ' + redactBuildLine(error?.message || error));
     process.exitCode = 1;

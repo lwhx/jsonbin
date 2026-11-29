@@ -30,8 +30,9 @@ const asNumber = (value: unknown): number => {
   if (!Number.isFinite(n) || n < 0 || n > 1e15) throw new Error("invalid_shadow_metric");
   return n;
 };
+// Analytics SQL 抽样加权聚合可能返回非负浮点数，经边界校验后四舍五入为安全整数
 const asCount = (value: unknown): number => {
-  const n = asNumber(value);
+  const n = Math.round(asNumber(value));
   if (!Number.isSafeInteger(n)) throw new Error("invalid_shadow_count");
   return n;
 };
@@ -122,7 +123,7 @@ export async function compareShadowAnalytics(
   // Independently read the existing KV aggregate. A failed SQL read cannot
   // replace, corrupt, or hide the legacy dashboard's historical values.
   const [legacyResult, sqlResult] = await Promise.allSettled([
-    queryAnalytics(env, hours),
+    queryAnalytics(env, hours, nowMs),
     Promise.all([
       sql.query({ query: queries.overview, params }),
       sql.query({ query: queries.statuses, params }),
@@ -164,10 +165,12 @@ export async function compareShadowAnalytics(
     const totalDuration = overviewRow ? asNumber(overviewRow.totalDurationMs ?? 0) : 0;
     const p95Duration = totalRequests
       ? asNumber(overviewRow.p95DurationMs) : 0;
-    const statuses = asRows(statusResult).map(row => ({
+    const rawStatuses = asRows(statusResult).map(row => ({
       status: Number(row.status),
       count: asCount(row.requests),
-    })).filter(row => Number.isInteger(row.status) && row.status >= 100 && row.status <= 599);
+    }));
+    const hasInvalidStatus = rawStatuses.some(row => !Number.isInteger(row.status) || row.status < 100 || row.status > 599);
+    const statuses = rawStatuses.filter(row => Number.isInteger(row.status) && row.status >= 100 && row.status <= 599);
     const counts = {
       count4xx: statuses.filter(s => s.status >= 400 && s.status < 500).reduce((sum, s) => sum + s.count, 0),
       count5xx: statuses.filter(s => s.status >= 500).reduce((sum, s) => sum + s.count, 0),
@@ -197,8 +200,11 @@ export async function compareShadowAnalytics(
     // Historical KV buckets and AE events can only be sensibly compared after
     // the configured start of shadow ingestion. It is still an approximate
     // operational comparison, never an exact accounting reconciliation.
+    const statusSum = statuses.reduce((sum, s) => sum + s.count, 0);
+    // 禁止包含非法状态码，同时容忍抽样加权分组四舍五入带来的微小合计误差
+    const statusTolerance = totalRequests === 0 ? 0 : Math.max(1, statuses.length);
     const comparable = coverage === "full_window" && !legacy.partial &&
-      statuses.reduce((sum, s) => sum + s.count, 0) === totalRequests;
+      !hasInvalidStatus && Math.abs(statusSum - totalRequests) <= statusTolerance;
     const requestDifference = totalRequests - legacy.overview.totalRequests;
     const deltas = comparable ? {
       requestDifference,

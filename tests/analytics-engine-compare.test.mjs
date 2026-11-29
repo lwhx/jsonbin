@@ -192,3 +192,68 @@ test('unexpected SQL endpoint dimensions are discarded before returning results'
   assert.deepEqual(data.shadow.endpoints, []);
   assert.equal(JSON.stringify(data).includes('sensitive-user-slug'), false);
 });
+
+test('shadow comparison passes nowMs to KV query and handles sampled fractional counts safely', async () => {
+  const fixedNowMs = Date.parse('2026-10-15T12:30:00.000Z');
+  const expectedHour = 'analytics:agg:2026-10-15T12';
+  const seenKvKeys = [];
+  const kv = {
+    async get(keys) {
+      seenKvKeys.push(...keys);
+      return new Map(keys.map(key => [key, key === expectedHour ? {
+        requests: 10,
+        totalDuration: 200,
+        durationHistogram: { 20: 10 },
+        statuses: { '200': 10 },
+        endpoints: {},
+        keys: {},
+        errors: {},
+      } : null]));
+    },
+  };
+  const sampledSql = {
+    async query({ query }) {
+      if (query.includes('AS totalRequests')) {
+        return { data: [{ totalRequests: '10.4', totalDurationMs: '208.2', p95DurationMs: '45.5' }], rows: 1 };
+      }
+      if (query.includes('blob3 AS status')) {
+        return { data: [{ status: '200', requests: '7.6' }, { status: '429', requests: '3.1' }], rows: 2 };
+      }
+      return {
+        data: [{ method: 'GET', route: '/api/v1/bins/:id', requests: '10.4', totalDurationMs: '208.2', errors: '3.1', p95DurationMs: '45.5' }],
+        rows: 1,
+      };
+    },
+  };
+  const env = {
+    CACHE: kv,
+    ANALYTICS_SQL: sampledSql,
+    ANALYTICS_SHADOW_COMPARE: '1',
+    ANALYTICS_EVENTS_SHADOW: '1',
+    ANALYTICS_SHADOW_DATASET: 'jsonbin-api-shadow-preview',
+    ANALYTICS_SHADOW_STARTED_AT: '2026-01-01T00:00:00.000Z',
+    ANALYTICS_KV_PROBE_FILTER_STARTED_AT: '2026-01-01T00:00:00.000Z',
+  };
+  const data = await compareShadowAnalytics(env, '1h', fixedNowMs);
+  assert.ok(seenKvKeys.includes(expectedHour), 'legacy KV query must align with explicit nowMs');
+  assert.equal(data.legacy.overview.totalRequests, 10);
+  assert.equal(data.shadow.available, true);
+  assert.equal(data.shadow.overview.totalRequests, 10);
+  assert.equal(data.shadow.overview.count429, 3);
+  assert.equal(data.comparable, true);
+
+  // 非法状态码行仍必须禁止 comparable=true
+  const invalidStatusEnv = {
+    ...env,
+    ANALYTICS_SQL: {
+      async query({ query }) {
+        if (query.includes('AS totalRequests')) return { data: [{ totalRequests: 10, totalDurationMs: 100, p95DurationMs: 10 }], rows: 1 };
+        if (query.includes('blob3 AS status')) return { data: [{ status: '200', requests: 10 }, { status: '999', requests: 1 }], rows: 2 };
+        return { data: [], rows: 0 };
+      },
+    },
+  };
+  const invalidStatusData = await compareShadowAnalytics(invalidStatusEnv, '1h', fixedNowMs);
+  assert.equal(invalidStatusData.shadow.available, true);
+  assert.equal(invalidStatusData.comparable, false);
+});

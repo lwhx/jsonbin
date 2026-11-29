@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ACTIVITY_ACTIONS, type ActivityAction, type ActivityEntry, type ActivityPage, type ActivityQuery } from '../../shared/activity';
+import { ACTIVITY_ACTIONS, ACTIVITY_RESOURCE_TYPES, type ActivityAction, type ActivityEntry, type ActivityPage, type ActivityQuery } from '../../shared/activity';
 import { base64UrlDecode, base64UrlEncode } from '../lib/crypto';
 import { requireDataBucket } from './r2';
 
@@ -13,7 +13,7 @@ export const identitySchema = z.object({ actor, provider: z.enum(['password', 'g
   if (actor.type === 'api_key') return provider === 'api_key' && uuid.safeParse(actor.id).success;
   return provider === 'password' ? actor.id === 'local-admin' : provider === 'github' && /^\d{1,20}$/.test(actor.id ?? '');
 });
-const entrySchema = z.object({ id: uuid, action: z.enum(actions), resourceType: z.enum(['auth', 'bin', 'collection', 'schema', 'key', 'system']),
+const entrySchema = z.object({ id: uuid, action: z.enum(actions), resourceType: z.enum(ACTIVITY_RESOURCE_TYPES),
   resourceId: uuid.nullable(), actor, provider: z.enum(['password', 'github', 'api_key', 'anonymous', 'system']),
   timestamp: z.iso.datetime(), summary: z.string(), requestId: uuid }).strict().refine(entry => {
     const [type, summary] = ACTIVITY_ACTIONS[entry.action];
@@ -30,7 +30,7 @@ function validKey(key: string) {
   return millis >= 0 && Number.isSafeInteger(millis) && activityKey(millis, match[2]) === key;
 }
 const cursorSchema = z.object({ v: z.literal(1), after: z.string().refine(key => key.startsWith('activity/') && new TextEncoder().encode(key).length <= 1024), action: z.enum(actions).nullable(),
-  resourceType: z.enum(['auth', 'bin', 'collection', 'schema', 'key', 'system']).nullable() }).strict();
+  resourceType: z.enum(ACTIVITY_RESOURCE_TYPES).nullable() }).strict();
 function decodeCursor(query: ActivityQuery) {
   if (query.cursor === undefined) return undefined;
   try {
@@ -71,6 +71,8 @@ export async function listActivity(env: Env, query: ActivityQuery): Promise<Acti
             gets++;
             candidates.push({ index: spanEnd, key: object.key, metadata });
             if (gets >= 40) { syncStopAt = spanEnd; spanEnd++; break; }
+            // 严格执行每轮并发上限，避免单页一次并发过多 R2 GET
+            if (candidates.length >= ACTIVITY_FETCH_CONCURRENCY) { spanEnd++; break; }
           }
         }
         if (scanned >= 1000) { syncStopAt = spanEnd; spanEnd++; break; }

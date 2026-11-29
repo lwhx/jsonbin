@@ -46,6 +46,9 @@ jobs:
       - name: Test
         run: npm run build:sdk && npm run build:mcp && npm run test:only
 
+      - name: Python SDK syntax and unit tests
+        run: python3 -m py_compile sdk/python/jsonbin_client/__init__.py && PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
+
       - name: Install browser
         run: npx playwright install --with-deps chromium
 

@@ -81,6 +81,29 @@ test('AI TXT export is deterministic and does not echo request querystrings or u
   assert.ok(badProtocol.includes('https://YOUR_JSONBIN_HOST/api/v1'));
 });
 
+test('AI TXT export honors configured APP_ORIGIN and avoids trailing slash on root curl', async () => {
+  const canonical = 'https://canonical-jsonbin.example.test';
+  const withOrigin = await app.fetch(
+    new Request('https://spoofed-host.example.test/api/v1/openapi.txt'),
+    { APP_ORIGIN: canonical },
+  );
+  assert.equal(withOrigin.status, 200);
+  const body = await withOrigin.text();
+  assert.ok(body.includes('当前站点：' + canonical));
+  assert.ok(body.includes('API 根路径：' + canonical + '/api/v1'));
+  assert.equal(body.includes('spoofed-host.example.test'), false);
+  assert.ok(body.includes('curl -i -X GET "$JSONBIN_BASE_URL/api/v1"'));
+  assert.equal(body.includes('curl -i -X GET "$JSONBIN_BASE_URL/api/v1/"'), false);
+
+  const badOrigin = await app.fetch(
+    new Request('https://spoofed-host.example.test/api/v1/openapi.txt'),
+    { APP_ORIGIN: 'https://invalid.example.test/with-path' },
+  );
+  const fallbackBody = await badOrigin.text();
+  assert.ok(fallbackBody.includes('API 根路径：https://YOUR_JSONBIN_HOST/api/v1'));
+  assert.equal(fallbackBody.includes('spoofed-host.example.test'), false);
+});
+
 test('AI TXT includes schema and a matching content type for multi-format request bodies', () => {
   const spec = {
     info: { title: 'Example', version: '1.0' },

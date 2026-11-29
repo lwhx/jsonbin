@@ -1,14 +1,16 @@
 import { syncSearchResource } from './search';
-import { assertBytes, isImportMarker, validateBusinessValue, MAX_VALUE_BYTES } from '../../shared/backup.ts';
-import { resolveCreateDefaults } from './settings';
+import { assertBytes, canonicalJson, isImportMarker, validateBusinessValue, MAX_VALUE_BYTES } from '../../shared/backup.ts';
+import { resolveCreateDefaults, getSettings } from './settings';
+import { DEFAULT_HISTORY_POLICY, LEGACY_HISTORY_POLICY, type HistoryPolicy } from '../../shared/history-policy.ts';
+import { SystemError } from '../../shared/system.ts';
 import { getJson, putJson, requireDataBucket, listJsonObjects } from "./r2";
 import { assertCollectionAvailable, getCollection, detachBinFromCollection } from "./collections";
 
 import { resolveSchemaBinding, assertBoundSchema } from "./schemas";
 import { SchemaError } from "../validation/schema";
-import { isActiveBin, normalizeEtag, type StoredBinMeta } from "./bin-state";
+import { isActiveBin, normalizeEtag, binVersionSequenceKey, type StoredBinMeta } from "./bin-state";
 export { normalizeEtag } from "./bin-state";
-import { binAliasKey, claimBinAlias, createBinAlias, readBinAlias, reconcileBinAliasToCanonical, releaseBinAlias, type BinAliasRecord } from "./bin-alias";
+import { binAliasKey, claimBinAlias, createBinAlias, readBinAlias, reconcileBinAliasToCanonical, releaseBinAlias, rewriteBinAlias, type BinAliasRecord } from "./bin-alias";
 export { binAliasKey, createBinAlias, rewriteBinAlias, claimBinAlias, type BinAliasRecord } from "./bin-alias";
 
 export type BinMeta = {
@@ -38,6 +40,11 @@ export type BinMeta = {
   purgeState?: "purging";
   purgeEtag?: string;
   lifecycleId?: string;
+  historyPolicy?: HistoryPolicy;
+  versionPins?: number[];
+  historyPrunePending?: number[];
+  /** 历史管理变更的唯一修订标记，防止清理登记与清除产生 ETag ABA 冲突。 */
+  historyRevision?: string;
 };
 
 export type BinRecord = {
@@ -100,27 +107,54 @@ function assertWritable(meta: BinMeta, etag: string, expectedEtag?: string) {
   }
 }
 
+/**
+ * 在写入不可变版本正文之前，先通过独立的 R2 CAS 高水位记录预留版本号。
+ * Bin 存续期间高水位单调递增，即使元数据 CAS 失败或历史被清理也不会回退，
+ * 避免延迟写请求复用已清理的版本号，且预留过程不改变外部可见的元数据 ETag。
+ */
 async function appendVersion(bucket: R2Bucket, id: string, currentVersion: number, value: unknown, message?: string) {
-  let nextVersion = currentVersion + 1;
-  let cursor: string | undefined;
-  do {
-    // Only key names matter here: customMetadata would inflate every LIST
-    // response for no consumer (listBinVersions reads it where it is used).
-    const page = await bucket.list({ prefix: `bins/${id}/versions/`, cursor });
-    for (const object of page.objects) {
-      const number = Number(object.key.split("/").pop()?.replace(/\.json$/, ""));
-      if (Number.isSafeInteger(number)) nextVersion = Math.max(nextVersion, number + 1);
+  const sequenceKey = binVersionSequenceKey(id);
+  let floor = currentVersion + 1;
+  let scan = false;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    let sequence: Awaited<ReturnType<typeof getJson<{ lastVersion: number }>>>;
+    try {
+      sequence = await getJson<{ lastVersion: number }>(bucket, sequenceKey);
+    } catch {
+      throw new SystemError(503, "version_sequence_unavailable");
     }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
-  // Never overwrite an existing version, including an orphan from a failed CAS.
-  for (let attempt = 0; attempt < 8; attempt++, nextVersion++) {
+    if (sequence && (!sequence.value || typeof sequence.value !== "object" || !Number.isSafeInteger(sequence.value.lastVersion) || sequence.value.lastVersion < 1)) {
+      throw new SystemError(503, "version_sequence_unavailable");
+    }
+    if (!sequence || scan) {
+      let cursor: string | undefined;
+      do {
+        const page = await bucket.list({ prefix: `bins/${id}/versions/`, cursor });
+        for (const object of page.objects) {
+          const filename = object.key.split("/").pop()!;
+          if (!/^\d{6,}\.json$/.test(filename)) continue;
+          const number = Number(filename.slice(0, -5));
+          if (Number.isSafeInteger(number) && number > 0 && object.key === versionKey(id, number)) {
+            floor = Math.max(floor, number + 1);
+          }
+        }
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+      scan = false;
+    }
+    const nextVersion = Math.max(floor, (sequence?.value.lastVersion ?? 0) + 1);
     if (!Number.isSafeInteger(nextVersion) || nextVersion < 1) throw new Error("version_limit_reached");
+    const reserved = await putJson(bucket, sequenceKey, { lastVersion: nextVersion }, {
+      onlyIf: sequence ? { etagMatches: normalizeEtag(sequence.etag) } : { etagDoesNotMatch: "*" },
+    });
+    if (!reserved) continue;
     const written = await putJson(bucket, versionKey(id, nextVersion), value, {
       onlyIf: { etagDoesNotMatch: "*" },
       customMetadata: message ? { message: message.slice(0, 500) } : undefined,
     });
     if (written) return nextVersion;
+    floor = nextVersion + 1;
+    scan = true;
   }
   throw new Error("etag_conflict");
 }
@@ -150,9 +184,12 @@ export async function cloneBin(
   // they inspected, so permission checks and the write use the same data.
   const current = source ?? await getBin(env, id);
   if (!current) throw new Error("not_found");
-  if (ifMatch && current.etag !== ifMatch && `"${current.etag}"` !== ifMatch && current.etag !== `"${ifMatch}"`) {
+  if (ifMatch && normalizeEtag(current.etag) !== normalizeEtag(ifMatch)) {
     throw new Error("etag_conflict");
   }
+
+  // 克隆前校验所属集合仍处于 active 状态，避免与集合删除并发产生悬空引用
+  await assertCollectionAvailable(env, current.meta.collectionId);
 
   // Schema pinned revision validation
   if (current.meta.schemaId && current.meta.schemaRevision) {
@@ -179,6 +216,7 @@ export async function cloneBin(
     schemaId: current.meta.schemaId ?? null,
     schemaRevision: current.meta.schemaRevision ?? null,
     currentVersion: 1,
+    historyPolicy: await getSettings(env).then(r => r.settings.defaultHistoryPolicy ?? DEFAULT_HISTORY_POLICY).catch(() => LEGACY_HISTORY_POLICY),
     size: new TextEncoder().encode(json).byteLength,
     locked: false,
     schemaLocked: false,
@@ -192,10 +230,16 @@ export async function cloneBin(
   const metaObject = await putJson(bucket, metaKey(newId), meta);
   await syncSearchResource(env, "bin", newId, meta);
 
+  if (meta.collectionId && (await getCollection(env, meta.collectionId))?.meta.status !== "active") {
+    await detachBinFromCollection(env, newId, meta.collectionId);
+    const latest = await getBin(env, newId);
+    if (latest) return latest;
+  }
+
   return {
     meta,
     value: current.value,
-    etag: metaObject.etag,
+    etag: metaObject.httpEtag,
   };
 }
 
@@ -242,7 +286,8 @@ export async function createBin(
 
   if (slug) {
     const aliasRecord: BinAliasRecord = { slug, binId: id, lifecycleId, createdAt: now };
-    if (!(await createBinAlias(bucket, aliasRecord))) throw new Error("slug_conflict");
+    // 若原 slug 持有者已过期或软删除（非活跃），允许通过 CAS 安全接管避免僵尸锁死
+    if (!(await claimAvailableSlug(env, bucket, aliasRecord))) throw new Error("slug_conflict");
   }
 
   const meta: BinMeta = {
@@ -257,6 +302,7 @@ export async function createBin(
     collectionId: input.collectionId ?? null,
     ...binding,
     currentVersion: 1,
+    historyPolicy: defaults.historyPolicy,
     size: new TextEncoder().encode(json).byteLength,
     locked: false,
     schemaLocked: input.schemaLocked ?? false,
@@ -266,9 +312,11 @@ export async function createBin(
     lifecycleId,
   };
 
+  let metaWritten = false;
   try {
     await putJson(bucket, versionKey(id, 1), input.value);
     const metaObject = await putJson(bucket, metaKey(id), meta);
+    metaWritten = true;
     await syncSearchResource(env, 'bin', id, meta);
 
     if (input.collectionId && (await getCollection(env, input.collectionId))?.meta.status !== "active") {
@@ -283,8 +331,8 @@ export async function createBin(
       etag: metaObject.httpEtag,
     };
   } catch (error) {
-    // Never delete a slug another bin may have re-claimed meanwhile.
-    if (slug) await releaseBinAlias(bucket, slug, id);
+    // 仅在 meta.json 尚未落盘时回滚别名，避免破坏已生效 Bin 的 slug 映射
+    if (slug && !metaWritten) await releaseBinAlias(bucket, slug, id, lifecycleId);
     throw error;
   }
 }
@@ -323,19 +371,23 @@ export async function getBin(
   };
 }
 
-export async function listBinVersions(env: Env, id: string) {
+export async function listBinVersions(env: Env, id: string, maxPages = 20, now = Date.now()) {
   const bucket = requireDataBucket(env);
   const current = await getJson<StoredBinMeta>(bucket, metaKey(id));
-  if (!current || !isActiveBin(current.value)) return null;
+  if (!current || !isActiveBin(current.value, now)) return null;
   const items: BinVersionSummary[] = [];
+  const pending = new Set(current.value.historyPrunePending ?? []);
   let cursor: string | undefined;
+  let pages = 0;
   do {
+    if (pages++ >= maxPages) throw new SystemError(503, "history_scan_limit");
     const page = await bucket.list({ prefix: `bins/${id}/versions/`, cursor, include: ["customMetadata"] });
     for (const object of page.objects) {
       const filename = object.key.split("/").pop()!;
       if (!/^\d{6,}\.json$/.test(filename)) continue;
       const version = Number(filename.slice(0, -5));
       if (!Number.isSafeInteger(version) || version < 1 || object.key !== versionKey(id, version)) continue;
+      if (pending.has(version)) continue;
       items.push({
         version,
         createdAt: object.customMetadata?.originalUploadedAt ?? object.uploaded.toISOString(),
@@ -352,7 +404,7 @@ export async function getBinVersion(env: Env, id: string, version: number): Prom
   const bucket = requireDataBucket(env);
   // Retained files of a deleted Bin are only accessible through future trash APIs.
   const current = await getJson<StoredBinMeta>(bucket, metaKey(id));
-  if (!current || !isActiveBin(current.value)) return null;
+  if (!current || !isActiveBin(current.value) || current.value.historyPrunePending?.includes(version)) return null;
   const object = await bucket.get(versionKey(id, version));
   if (!object) return null;
   return { id, version, createdAt: object.customMetadata?.originalUploadedAt ?? object.uploaded.toISOString(), size: object.size,
@@ -363,7 +415,7 @@ export async function restoreBinVersion(env: Env, id: string, version: number, e
   const historical = await getBinVersion(env, id, version);
   if (!historical) return null;
   // Reuse conditional append and metadata CAS; restoration never overwrites history.
-  return updateBin(env, id, historical.value, expectedEtag);
+  return updateBin(env, id, historical.value, expectedEtag, undefined, undefined, true);
 }
 
 export async function updateBin(
@@ -373,8 +425,9 @@ export async function updateBin(
   expectedEtag?: string,
   message?: string,
   /** A meta snapshot the caller already read and asserts against; skips one R2 GET. */
-  snapshot?: { value: StoredBinMeta; etag: string },
-): Promise<BinRecord | null> {
+  snapshot?: { value: StoredBinMeta; etag: string; currentValue?: unknown },
+  forceVersion = false,
+): Promise<(BinRecord & { unchanged?: boolean }) | null> {
   const bucket = requireDataBucket(env);
   const current = snapshot ?? await getJson<StoredBinMeta>(bucket, metaKey(id));
   if (!current || !isActiveBin(current.value)) return null;
@@ -385,7 +438,26 @@ export async function updateBin(
   validateBusinessValue(value);
   assertBytes(value, MAX_VALUE_BYTES);
   await assertBoundSchema(env, current.value, value);
-  const nextVersion = await appendVersion(bucket, id, current.value.currentVersion, value, message);
+  // 鉴权、锁、ETag 与 Schema 校验通过后，若 JSON 内容无实质变化且无备注/非显式恢复，直接返回原快照并标记 unchanged
+  if (!forceVersion && !message) {
+    const previous = snapshot && Object.hasOwn(snapshot, "currentValue")
+      ? { value: snapshot.currentValue }
+      : await getJson<unknown>(bucket, versionKey(id, current.value.currentVersion));
+    if (!previous) throw new Error("version_missing");
+    if (canonicalJson(previous.value) === canonicalJson(value)) {
+      return { meta: current.value, value: previous.value, etag: current.etag, unchanged: true };
+    }
+  }
+  let nextVersion: number;
+  try {
+    nextVersion = await appendVersion(bucket, id, current.value.currentVersion, value, message);
+  } catch (error) {
+    try {
+      const latest = await getJson<StoredBinMeta>(bucket, metaKey(id));
+      if (latest && !isImportMarker(latest.value) && latest.value.purgeState) await bucket.delete(binVersionSequenceKey(id));
+    } catch { /* 清理失败不得覆盖原始写入异常 */ }
+    throw error;
+  }
   const now = new Date().toISOString();
   const json = JSON.stringify(value);
 
@@ -404,8 +476,10 @@ export async function updateBin(
   );
   if (!written) {
     // A purge may have raced this in-flight append; don't leave its new orphan behind.
-    const latest = await getJson<StoredBinMeta>(bucket, metaKey(id));
-    if (latest && !isImportMarker(latest.value) && latest.value.purgeState) await bucket.delete(versionKey(id, nextVersion));
+    try {
+      const latest = await getJson<StoredBinMeta>(bucket, metaKey(id));
+      if (latest && !isImportMarker(latest.value) && latest.value.purgeState) await bucket.delete([versionKey(id, nextVersion), binVersionSequenceKey(id)]);
+    } catch { /* 清理失败不得覆盖 etag_conflict */ }
     throw new Error("etag_conflict");
   }
 
@@ -425,30 +499,30 @@ export async function transformBin(env: Env, id: string, transform: (value: unkn
   // The snapshot transformBin already loaded IS the CAS baseline: re-reading
   // the metadata inside updateBin would fetch the identical bytes.
   return updateBin(env, id, transform(current.value), current.etag, undefined,
-    { value: current.meta, etag: current.etag });
+    { value: current.meta, etag: current.etag, currentValue: current.value });
 }
 
-export async function deleteBin(env: Env, id: string, expectedEtag?: string) {
+export async function deleteBin(env: Env, id: string, expectedEtag?: string): Promise<{ ok: true; alreadyDeleted: boolean } | null> {
   const bucket = requireDataBucket(env);
   const current = await getJson<StoredBinMeta>(bucket, metaKey(id));
-  if (!current || isImportMarker(current.value) || current.value.purgeState === "purged") return false;
+  if (!current || isImportMarker(current.value) || current.value.purgeState === "purged") return null;
+  // 已软删除记录保持 DELETE 幂等语义，但标记 alreadyDeleted 避免重复触发审计日志
+  if (current.value.deletedAt) return { ok: true, alreadyDeleted: true };
+  if (!isActiveBin(current.value)) return null;
 
   // A CAS tombstone makes deletion compete atomically with locking and writes.
   // Retain it so no delayed writer can recreate an active Bin after deletion.
-  let deleted = current.value;
-  if (!deleted.deletedAt) {
-    if (!isActiveBin(deleted)) return false;
-    assertWritable(deleted, current.etag, expectedEtag);
-    deleted = { ...deleted, deletedAt: new Date().toISOString(), deletionReason: "manual" };
-    const written = await putJson(bucket, metaKey(id), deleted, {
-      onlyIf: { etagMatches: normalizeEtag(current.etag) },
-    });
-    if (!written) throw new Error("etag_conflict");
-  }
+  assertWritable(current.value, current.etag, expectedEtag);
+  const deleted: BinMeta = { ...current.value, deletedAt: new Date().toISOString(), deletionReason: "manual" };
+  const written = await putJson(bucket, metaKey(id), deleted, {
+    onlyIf: { etagMatches: normalizeEtag(current.etag) },
+  });
+  if (!written) throw new Error("etag_conflict");
+
   // Canonical metadata is now the trash record. Avoid a second mutable archive
   // which a delayed deletion could overwrite after restoration or permanent purge.
   await syncSearchResource(env, 'bin', id, deleted);
-  return true;
+  return { ok: true, alreadyDeleted: false };
 }
 
 export type BinMetadataInput = {
@@ -525,10 +599,13 @@ export async function updateBinMetadata(
   if (!current) return null;
   const unlockOnly = input.locked === false && Object.keys(input).length === 1;
   assertWritable(unlockOnly ? { ...current.meta, locked: false } : current.meta, current.etag, expectedEtag);
+  if (input.locked === true && current.meta.historyPrunePending?.length) throw new SystemError(409, "history_prune_pending");
   await assertCollectionAvailable(env, input.collectionId);
 
-  const changedSlug = input.slug !== undefined && input.slug !== current.meta.slug;
-  const newSlug = changedSlug ? validateSlug(input.slug) : current.meta.slug;
+  // 先规范化 input.slug 再与现有 slug 比较，避免仅大小写不同触发自我 slug_conflict
+  const normalizedSlug = input.slug !== undefined ? validateSlug(input.slug) : undefined;
+  const changedSlug = normalizedSlug !== undefined && normalizedSlug !== current.meta.slug;
+  const newSlug = changedSlug ? normalizedSlug : current.meta.slug;
   const oldSlug = current.meta.slug;
   const tags = input.tags !== undefined ? validateTags(input.tags) : current.meta.tags;
 
@@ -543,10 +620,10 @@ export async function updateBinMetadata(
   const lifecycleId = current.meta.lifecycleId ?? crypto.randomUUID();
   const now = new Date().toISOString();
 
-  // Atomically claim new slug if changed
+  // Atomically claim new slug if changed (allowing CAS takeover from inactive holders)
   if (changedSlug && newSlug) {
     const aliasRecord: BinAliasRecord = { slug: newSlug, binId: id, lifecycleId, createdAt: now };
-    if (!(await createBinAlias(bucket, aliasRecord))) throw new Error("slug_conflict");
+    if (!(await claimAvailableSlug(env, bucket, aliasRecord))) throw new Error("slug_conflict");
   }
 
   const meta: BinMeta = {
@@ -559,7 +636,7 @@ export async function updateBinMetadata(
     updatedAt: now,
   };
   if (meta.schemaLocked && !meta.schemaId) {
-    if (changedSlug && newSlug) await releaseBinAlias(bucket, newSlug, id);
+    if (changedSlug && newSlug) await releaseBinAlias(bucket, newSlug, id, lifecycleId);
     throw new SchemaError("schema_required");
   }
 
@@ -569,16 +646,16 @@ export async function updateBinMetadata(
       onlyIf: { etagMatches: normalizeEtag(current.etag) },
     });
     if (!written) {
-      if (changedSlug && newSlug) await releaseBinAlias(bucket, newSlug, id);
+      if (changedSlug && newSlug) await releaseBinAlias(bucket, newSlug, id, lifecycleId);
       throw new Error("etag_conflict");
     }
     // Delete old slug alias after CAS success, without touching a re-claimed slug.
     if (changedSlug && oldSlug) {
-      await releaseBinAlias(bucket, oldSlug, id);
+      await releaseBinAlias(bucket, oldSlug, id, lifecycleId);
     }
   } catch (error) {
     if (changedSlug && newSlug && !written) {
-      await releaseBinAlias(bucket, newSlug, id);
+      await releaseBinAlias(bucket, newSlug, id, lifecycleId);
     }
     throw error;
   }
@@ -587,8 +664,21 @@ export async function updateBinMetadata(
     await detachBinFromCollection(env, id, input.collectionId);
     return getBin(env, id);
   }
-  await syncSearchResource(env, 'bin', id, meta);
+  await syncSearchResource(env, 'bin', id, meta, changedSlug ? oldSlug : undefined);
   return { meta, value: current.value, etag: written.httpEtag };
+}
+
+/** 原子申请 slug：空位直接创建，若原持有者已非活跃或同 Bin 则通过 CAS 接管。 */
+async function claimAvailableSlug(env: Env, bucket: R2Bucket, record: BinAliasRecord): Promise<boolean> {
+  if (await createBinAlias(bucket, record)) return true;
+  const existing = await readBinAlias(bucket, record.slug);
+  if (!existing) return Boolean(await createBinAlias(bucket, record));
+  if (existing.value.binId === record.binId) {
+    return Boolean(await rewriteBinAlias(bucket, record, existing.etag));
+  }
+  const owner = await getBinMetadata(env, existing.value.binId);
+  if (owner && owner.value.slug === record.slug) return false;
+  return Boolean(await rewriteBinAlias(bucket, record, existing.etag));
 }
 
 export async function getBinBySlug(env: Env, slug: string): Promise<BinRecord | null> {

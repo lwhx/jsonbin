@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import { version } from "../../../package.json";
 import { readApiKey } from "../storage/keys";
+import { DEFAULT_KEY_RATE_LIMIT, limitKeyRequest } from "../storage/rate-limit";
 import { readBoundedJson } from "../lib/system-http";
 import { SystemError } from "../../shared/system";
 // Circular on purpose: index.ts registers this router, and tool calls
@@ -221,7 +222,13 @@ const MCP_TOOLS = [
  */
 async function internalFetch(c: Context<{ Bindings: Env }>, path: string, options: RequestInit = {}): Promise<{ status: number; data: any; headers: Headers }> {
   const url = new URL(c.req.url);
-  const targetUrl = `${url.origin}/api/v1${path.startsWith("/") ? path : `/${path}`}`;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const target = new URL(`/api/v1${normalizedPath}`, url.origin);
+  // 防止路径穿越或跳出 /api/v1 命名空间
+  if (target.origin !== url.origin || !target.pathname.startsWith("/api/v1/") || normalizedPath.includes("..")) {
+    throw new McpToolError({ error: "validation_failed", statusCode: 422 });
+  }
+  const targetUrl = target.toString();
   const headers = new Headers(options.headers);
 
   // Forward client auth
@@ -300,6 +307,33 @@ function requireOk(status: number, data: any): any {
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SLUG_PATTERN = /^[a-z0-9][a-z0-9-_]{1,62}[a-z0-9]$/i;
+
+function invalidToolArg(): never {
+  throw new McpToolError({ error: "validation_failed", statusCode: 422 });
+}
+
+function requireUuid(value: unknown): string {
+  if (typeof value !== "string" || !UUID_PATTERN.test(value)) invalidToolArg();
+  return encodeURIComponent(value);
+}
+
+function requireIdOrSlugPath(value: unknown, suffix = ""): string {
+  if (typeof value !== "string") invalidToolArg();
+  if (UUID_PATTERN.test(value)) return `/bins/${encodeURIComponent(value)}${suffix}`;
+  if (SLUG_PATTERN.test(value)) return `/b/${encodeURIComponent(value.toLowerCase())}${suffix}`;
+  invalidToolArg();
+}
+
+function requirePositiveInt(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) invalidToolArg();
+  return value;
+}
+
+function requireNonEmptyString(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) invalidToolArg();
+  return value;
+}
 
 /**
  * Execute a specific tool on behalf of the caller.
@@ -320,9 +354,9 @@ async function executeTool(c: Context<{ Bindings: Env }>, name: string, args: an
     }
     case "list_bins": {
       const q = new URLSearchParams();
-      if (args.tag) q.set("tag", args.tag);
-      if (args.favorite !== undefined) q.set("favorite", String(args.favorite));
-      if (args.pinned !== undefined) q.set("pinned", String(args.pinned));
+      if (typeof args.tag === "string" && args.tag) q.set("tag", args.tag);
+      if (typeof args.favorite === "boolean") q.set("favorite", String(args.favorite));
+      if (typeof args.pinned === "boolean") q.set("pinned", String(args.pinned));
       const qs = q.toString() ? `?${q.toString()}` : "";
       const { status, data } = await internalFetch(c, `/bins${qs}`);
       requireOk(status, data);
@@ -341,7 +375,7 @@ async function executeTool(c: Context<{ Bindings: Env }>, name: string, args: an
       };
     }
     case "get_bin": {
-      const path = UUID_PATTERN.test(args.idOrSlug) ? `/bins/${args.idOrSlug}` : `/b/${args.idOrSlug}`;
+      const path = requireIdOrSlugPath(args.idOrSlug);
       const { status, data, headers } = await internalFetch(c, path);
       requireOk(status, data);
       if (data && typeof data === "object" && !data.etag) {
@@ -350,26 +384,37 @@ async function executeTool(c: Context<{ Bindings: Env }>, name: string, args: an
       return data;
     }
     case "get_published_bin": {
-      const path = UUID_PATTERN.test(args.idOrSlug) ? `/bins/${args.idOrSlug}/published` : `/b/${args.idOrSlug}/published`;
+      const path = requireIdOrSlugPath(args.idOrSlug, "/published");
       const { status, data } = await internalFetch(c, path);
       return requireOk(status, data);
     }
     case "search_bins": {
-      const limit = args.limit || 20;
-      const { status, data } = await internalFetch(c, `/search?q=${encodeURIComponent(args.query)}&type=bin&limit=${limit}`);
+      const query = requireNonEmptyString(args.query);
+      const limit = args.limit === undefined ? 20 : requirePositiveInt(args.limit);
+      if (limit > 100) invalidToolArg();
+      const params = new URLSearchParams({ q: query, type: "bin", limit: String(limit) });
+      const { status, data } = await internalFetch(c, `/search?${params.toString()}`);
       return requireOk(status, data);
     }
     case "search_json": {
-      const qs = args.mode ? `&mode=${encodeURIComponent(args.mode)}` : "";
-      const { status, data } = await internalFetch(c, `/search/content?q=${encodeURIComponent(args.query)}${qs}`);
+      const query = requireNonEmptyString(args.query);
+      const params = new URLSearchParams({ q: query });
+      if (args.mode !== undefined) {
+        if (args.mode !== "keys" && args.mode !== "all") invalidToolArg();
+        params.set("mode", args.mode);
+      }
+      const { status, data } = await internalFetch(c, `/search/content?${params.toString()}`);
       return requireOk(status, data);
     }
     case "list_bin_versions": {
-      const { status, data } = await internalFetch(c, `/bins/${args.id}/versions`);
+      const id = requireUuid(args.id);
+      const { status, data } = await internalFetch(c, `/bins/${id}/versions`);
       return requireOk(status, data);
     }
     case "get_bin_version": {
-      const { status, data, headers } = await internalFetch(c, `/bins/${args.id}/versions/${args.version}`);
+      const id = requireUuid(args.id);
+      const version = requirePositiveInt(args.version);
+      const { status, data, headers } = await internalFetch(c, `/bins/${id}/versions/${version}`);
       requireOk(status, data);
       if (data && typeof data === "object" && !data.etag) {
         data.etag = headers.get("ETag") || "";
@@ -377,14 +422,16 @@ async function executeTool(c: Context<{ Bindings: Env }>, name: string, args: an
       return data;
     }
     case "update_bin": {
+      const id = requireUuid(args.id);
+      const etag = requireNonEmptyString(args.etag);
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
-        "If-Match": args.etag,
+        "If-Match": etag,
       };
-      if (args.message) {
+      if (typeof args.message === "string" && args.message) {
         headers["X-JSONBin-Message"] = encodeURIComponent(args.message);
       }
-      const { status, data } = await internalFetch(c, `/bins/${args.id}`, {
+      const { status, data } = await internalFetch(c, `/bins/${id}`, {
         method: "PUT",
         headers,
         body: JSON.stringify({ value: args.value }),
@@ -392,53 +439,65 @@ async function executeTool(c: Context<{ Bindings: Env }>, name: string, args: an
       return requireOk(status, data);
     }
     case "merge_patch_bin": {
-      const { status, data } = await internalFetch(c, `/bins/${args.id}`, {
+      const id = requireUuid(args.id);
+      const etag = requireNonEmptyString(args.etag);
+      const { status, data } = await internalFetch(c, `/bins/${id}`, {
         method: "PATCH",
         headers: {
           "Content-Type": "application/merge-patch+json",
-          "If-Match": args.etag,
+          "If-Match": etag,
         },
         body: JSON.stringify(args.patch),
       });
       return requireOk(status, data);
     }
     case "json_patch_bin": {
-      const { status, data } = await internalFetch(c, `/bins/${args.id}`, {
+      const id = requireUuid(args.id);
+      const etag = requireNonEmptyString(args.etag);
+      const { status, data } = await internalFetch(c, `/bins/${id}`, {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json-patch+json",
-          "If-Match": args.etag,
+          "If-Match": etag,
         },
         body: JSON.stringify(args.operations),
       });
       return requireOk(status, data);
     }
     case "publish_bin": {
-      const { status, data } = await internalFetch(c, `/bins/${args.id}/publish`, {
+      const id = requireUuid(args.id);
+      const etag = requireNonEmptyString(args.etag);
+      const body = args.version === undefined ? {} : { version: requirePositiveInt(args.version) };
+      const { status, data } = await internalFetch(c, `/bins/${id}/publish`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "If-Match": args.etag,
+          "If-Match": etag,
         },
-        body: JSON.stringify({ version: args.version }),
+        body: JSON.stringify(body),
       });
       return requireOk(status, data);
     }
     case "rollback_bin": {
-      const { status, data } = await internalFetch(c, `/bins/${args.id}/rollback`, {
+      const id = requireUuid(args.id);
+      const etag = requireNonEmptyString(args.etag);
+      const version = requirePositiveInt(args.version);
+      const { status, data } = await internalFetch(c, `/bins/${id}/rollback`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "If-Match": args.etag,
+          "If-Match": etag,
         },
-        body: JSON.stringify({ version: args.version }),
+        body: JSON.stringify({ version }),
       });
       return requireOk(status, data);
     }
     case "clone_bin": {
-      const { status, data } = await internalFetch(c, `/bins/${args.id}/clone`, {
+      const id = requireUuid(args.id);
+      const etag = requireNonEmptyString(args.etag);
+      const { status, data } = await internalFetch(c, `/bins/${id}/clone`, {
         method: "POST",
-        headers: { "If-Match": args.etag },
+        headers: { "If-Match": etag },
       });
       return requireOk(status, data);
     }
@@ -447,7 +506,7 @@ async function executeTool(c: Context<{ Bindings: Env }>, name: string, args: an
   }
 }
 
-/** Reject requests without a valid, non-revoked, non-expired Bearer API key. */
+/** Reject requests without a valid, non-revoked, non-expired Bearer API key, and enforce per-Key rate limits. */
 async function verifyBearer(c: Context<{ Bindings: Env }>): Promise<Response | null> {
   const authorization = c.req.header("Authorization") ?? "";
   const token = /^Bearer\s+(\S+)$/i.exec(authorization.trim())?.[1];
@@ -455,11 +514,19 @@ async function verifyBearer(c: Context<{ Bindings: Env }>): Promise<Response | n
     c.header("WWW-Authenticate", 'Bearer realm="JSONBin MCP"');
     return c.json({ jsonrpc: "2.0", error: { code: -32000, message: "Unauthorized: valid Bearer token required" } }, 401);
   }
-  const key = await readApiKey(c.env, token);
-  if (!key) {
+  const current = await readApiKey(c.env, token);
+  if (!current) {
     c.header("WWW-Authenticate", 'Bearer realm="JSONBin MCP", error="invalid_token"');
     return c.json({ jsonrpc: "2.0", error: { code: -32000, message: "Unauthorized: invalid or revoked token" } }, 401);
   }
+  // 在入口层即实施 API Key 原子限流，防止 ping / tools/list / 批处理绕过 rateLimitPerMinute
+  const limit = current.key.rateLimitPerMinute === undefined ? DEFAULT_KEY_RATE_LIMIT : current.key.rateLimitPerMinute;
+  if (limit !== null) {
+    const limited = await limitKeyRequest(c.env, current.key.id, limit);
+    if (limited) return limited;
+  }
+  (c.set as any)("apiKey", current.key);
+  (c.set as any)("apiKeyId", current.key.id);
   return null;
 }
 

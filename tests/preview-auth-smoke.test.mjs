@@ -27,3 +27,30 @@ test('SEC-002 smoke detects missing Preview secrets without password guesses or 
   }), /Set Preview-only ADMIN_PASSWORD and SESSION_SECRET/);
   assert.equal(requests, 1);
 });
+
+test('SEC-002 auth smoke 在多 Set-Cookie 响应头下精确提取 jb_session=', async () => {
+  let seenCookie = '';
+  const fetchImpl = async (url, opt = {}) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === '/api/v1/auth/config') {
+      return Response.json({ passwordEnabled: true });
+    }
+    if (pathname === '/api/v1/auth/login') {
+      const headers = new Headers({ 'content-type': 'application/json' });
+      headers.append('set-cookie', '__cf_bm=bot-cookie-value; Path=/; HttpOnly');
+      headers.append('set-cookie', 'jb_session=session-token-xyz; Path=/; HttpOnly; Secure');
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+    }
+    if (pathname === '/api/v1/bins' && opt.method === 'POST') {
+      seenCookie = opt.headers?.Cookie || '';
+      return new Response(JSON.stringify({ error: 'stop_early_for_test' }), { status: 500 });
+    }
+    return Response.json({ items: [] });
+  };
+
+  await assert.rejects(
+    credentialedSmoke({ password: 'only-for-tests-1234567890', fetchImpl, skipMinuteWait: true }),
+    /HTTP 500/,
+  );
+  assert.equal(seenCookie, 'jb_session=session-token-xyz');
+});

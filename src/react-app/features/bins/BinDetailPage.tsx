@@ -3,7 +3,7 @@ import { downloadBytes } from '../settings/download';
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Copy, Save, Trash2, Braces, RefreshCw } from "lucide-react";
-import { BinApiError, getBin, getBinIfChanged, removeBin, saveBin, saveBinMetadata, restoreBinVersion } from "./api";
+import { BinApiError, cloneBinRecord, getBin, getBinIfChanged, publishBinVersion, removeBin, saveBin, saveBinMetadata, restoreBinVersion } from "./api";
 import { createDraft, isDirty, parseJson, receiveRecord, savedDraft } from "./editor-state";
 import type { Draft } from "./editor-state";
 import type { BinRecord, MetadataInput } from "./types";
@@ -30,8 +30,22 @@ function isJsonObject(value: unknown): value is Record<string, import("./json-fo
 }
 
 function metadataOf(record: BinRecord): MetadataInput {
-  const { name, slug, tags, favorite, pinned, description, visibility, collectionId, schemaId, schemaLocked, expiresAt } = record.meta;
-  return { name, slug: slug ?? null, tags: tags ?? [], favorite: favorite ?? false, pinned: pinned ?? false, description, visibility, collectionId, schemaId, schemaLocked, expiresAt, refreshSchema: false };
+  const { name, slug, tags, favorite, pinned, description, visibility, collectionId, schemaId, schemaLocked, expiresAt, contentSearchMode } = record.meta;
+  return {
+    name,
+    slug: slug ?? null,
+    tags: tags ?? [],
+    favorite: favorite ?? false,
+    pinned: pinned ?? false,
+    description,
+    visibility,
+    collectionId,
+    schemaId,
+    schemaLocked,
+    expiresAt,
+    contentSearchMode: contentSearchMode ?? "off",
+    refreshSchema: false,
+  };
 }
 
 export function BinDetailPage({ id, dark, onBack, onDeleted, onDirtyChange }: {
@@ -49,7 +63,7 @@ export function BinDetailPage({ id, dark, onBack, onDeleted, onDirtyChange }: {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [metadata, setMetadata] = useState<MetadataInput | null>(null);
   const [tab, setTab] = useState<Tab>("编辑器");
-  const [busy, setBusy] = useState<"json" | "metadata" | "delete" | "reload" | "restore" | "lock" | "export" | null>(null);
+  const [busy, setBusy] = useState<"json" | "metadata" | "delete" | "reload" | "restore" | "lock" | "export" | "clone" | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [notice, setNotice] = useState("");
   useEffect(() => {
@@ -61,8 +75,9 @@ export function BinDetailPage({ id, dark, onBack, onDeleted, onDirtyChange }: {
   const [formSession, setFormSession] = useState<JsonFormState | null>(null);
   const [formRevision, setFormRevision] = useState(0);
   const [saveMessage, setSaveMessage] = useState("");
+  const [historyDirty, setHistoryDirty] = useState(false);
   const metadataDirty = Boolean(draft && metadata && JSON.stringify(metadata) !== JSON.stringify(metadataOf(draft.record)));
-  const dirty = Boolean(draft && (metadataDirty || formSession?.dirty || isDirty(draft)));
+  const dirty = Boolean(draft && (metadataDirty || formSession?.dirty || isDirty(draft) || historyDirty));
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
   const parsed = useMemo(() => draft ? parseJson(draft.text) : null, [draft?.text]);
@@ -138,6 +153,7 @@ export function BinDetailPage({ id, dark, onBack, onDeleted, onDirtyChange }: {
     if (tab === "表单编辑" && formSession?.valid === false) return;
     const parsed = parseJson(draft.text); if (!parsed.valid) return;
     const submittedText = draft.text;
+    const previousVersion = draft.record.meta.currentVersion;
     const message = saveMessage.trim() || undefined;
     setBusy("json"); setError(null); setNotice("");
     try {
@@ -152,7 +168,7 @@ export function BinDetailPage({ id, dark, onBack, onDeleted, onDirtyChange }: {
       client.setQueryData(["bin", id], record);
       await client.invalidateQueries({ queryKey: ["bins"] });
       await client.invalidateQueries({ queryKey: ["bin-versions", id] });
-      setNotice("保存成功，已生成新的版本。");
+      setNotice(record.meta.currentVersion === previousVersion ? "JSON 内容无实质变化，未生成新版本。" : "保存成功，已生成新的版本。");
     } catch (caught) { report(caught); } finally { setBusy(null); }
   }
   async function saveSettings() {
@@ -204,29 +220,61 @@ export function BinDetailPage({ id, dark, onBack, onDeleted, onDirtyChange }: {
       message: `将生产已发布指针 (Published Version) 指向 v${version}。通过 /published 读取的外部应用将即时切换到该版本。`,
       confirmLabel: "确认发布",
     })) return;
+    if (!mounted.current) return;
+    const hadMetadataDraft = metadataDirty;
     setBusy("metadata"); setError(null); setNotice("");
     try {
-      const res = await fetch(`/api/v1/bins/${id}/publish`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json", "If-Match": draft.record.etag },
-        body: JSON.stringify({ version }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        setError(new Error(body.error === "schema_validation_failed" ? "该历史版本不符合当前数据模型，无法发布。" : "发布失败，可能版本冲突，请重试。"));
-        return;
-      }
-      const updated = await res.json();
+      await client.cancelQueries({ queryKey: ["bin", id] });
+      const updated = await publishBinVersion(id, version, draft.record.etag);
       if (!mounted.current) return;
-      setDraft(createDraft(updated)); setMetadata(metadataOf(updated));
+      await client.cancelQueries({ queryKey: ["bin", id] });
+      if (!mounted.current) return;
+      // 发布仅移动已发布版本指针，保留编辑器中尚未保存的 JSON 草稿与设置草稿。
+      setDraft(previous => previous ? savedDraft(previous, updated, previous.savedText) : createDraft(updated));
+      if (!hadMetadataDraft) setMetadata(metadataOf(updated));
       client.setQueryData(["bin", id], updated);
       await client.invalidateQueries({ queryKey: ["bins"] });
-      setNotice(`已成功发布配置 v${version}！`);
-    } catch {
-      setError(new Error("网络异常，无法发布配置。"));
+      if (!mounted.current) return;
+      setNotice(hadMetadataDraft ? `已成功发布配置 v${version}！未保存的设置草稿已保留。` : `已成功发布配置 v${version}！`);
+    } catch (caught) {
+      if (mounted.current) report(caught);
     } finally {
-      setBusy(null);
+      if (mounted.current) setBusy(null);
+    }
+  }
+  async function syncHistoryRecord() {
+    try {
+      await client.cancelQueries({ queryKey: ["bin", id] });
+      const latest = await getBin(id);
+      if (!mounted.current) return;
+      // 历史策略/保护/清理变更仅推进基准 record 与 ETag，保留编辑器与设置页尚未保存的草稿
+      setDraft(previous => previous ? savedDraft(previous, latest, previous.savedText) : createDraft(latest));
+      if (!metadataDirty) setMetadata(metadataOf(latest));
+      client.setQueryData(["bin", id], latest);
+    } catch { /* 刷新失败交由页面下次查询处理 */ }
+  }
+  async function cloneBin() {
+    if (!draft || busy) return;
+    if (dirty && !await confirm({
+      title: "克隆数据仓？",
+      message: "克隆将基于服务器已保存的快照创建新数据仓；跳转后当前页面未保存的修改将丢失。",
+      confirmLabel: "继续克隆",
+      cancelLabel: "继续编辑",
+      danger: true,
+    })) return;
+    if (!mounted.current) return;
+    setBusy("clone"); setError(null); setNotice("");
+    try {
+      const data = await cloneBinRecord(id, draft.record.etag);
+      await client.invalidateQueries({ queryKey: ["bins"] });
+      if (!mounted.current) return;
+      onDirtyChange(false);
+      setNotice("克隆成功，正在跳转…");
+      window.location.hash = `#/bins/${encodeURIComponent(data.meta.id)}`;
+    } catch (caught) {
+      if (mounted.current) report(caught);
+    } finally {
+      if (mounted.current) setBusy(null);
     }
   }
   async function confirmDelete() {
@@ -308,24 +356,9 @@ export function BinDetailPage({ id, dark, onBack, onDeleted, onDirtyChange }: {
       <CopyButton label="复制 Bin ID" value={id} />
       <CopyButton label="复制 API 地址" value={apiUrl} />
       <CopyButton label="复制 JSON" title="复制当前 JSON 内容" value={draft.text} />
-      <button type="button" className="secondary-button" onClick={async () => {
-        try {
-          const res = await fetch(`/api/v1/bins/${id}/clone`, {
-            method: "POST",
-            credentials: "include",
-            headers: { "If-Match": record.etag },
-          });
-          if (res.ok) {
-            const data = await res.json();
-            setNotice("克隆成功，正在跳转…");
-            window.location.hash = `#/bins/${data.meta.id}`;
-          } else {
-            setError(new Error("克隆失败，可能版本已变更，请刷新重试。"));
-          }
-        } catch {
-          setError(new Error("网络异常，无法克隆数据仓。"));
-        }
-      }} title="基于当前快照克隆为新数据仓"><Copy size={14} />克隆</button>
+      <button type="button" className="secondary-button" disabled={Boolean(busy)} onClick={() => void cloneBin()} title="基于已保存快照克隆为新数据仓">
+        <Copy size={14} />{busy === "clone" ? "正在克隆…" : "克隆"}
+      </button>
     </div>
     {notice && <p className="detail-notice" role="status">{notice}</p>}
     {error && <div className="detail-error" role="alert">{error.message}
@@ -357,11 +390,12 @@ export function BinDetailPage({ id, dark, onBack, onDeleted, onDirtyChange }: {
       button?.focus();
     }}>
       {(['表单编辑', '编辑器', '树形视图', '历史版本', 'API', '设置'] as const).map(item => {
-        const hasDirty = (item === '设置' && metadataDirty) || ((item === '表单编辑' || item === '编辑器') && isDirty(draft));
+        const hasDirty = (item === '设置' && metadataDirty)
+          || ((item === '表单编辑' || item === '编辑器') && isDirty(draft))
+          || (item === '历史版本' && historyDirty);
         return (
           <button key={item} id={`detail-tab-${item}`} type="button" role="tab" aria-selected={tab === item}
             tabIndex={tab === item ? 0 : -1} aria-controls={`detail-panel-${item}`}
-            onFocus={() => { if (tab !== item) void requestTabChange(item); }}
             onClick={() => void requestTabChange(item)}>
             {item}
             {hasDirty && <span className="tab-dirty-indicator" aria-hidden="true" />}
@@ -410,7 +444,7 @@ export function BinDetailPage({ id, dark, onBack, onDeleted, onDirtyChange }: {
         : <div className="json-tree-invalid"><p className="detail-error" role="alert">{parsed.error}请返回编辑器修正后查看树形视图。</p>
           <button type="button" className="secondary-button" onClick={() => setTab('编辑器')}>返回编辑器</button></div>)}
       {tab === "历史版本" && <Suspense fallback={<p role="status">正在加载版本历史…</p>}>
-        <BinHistory record={record} dark={dark} busy={Boolean(busy)} onRestore={restore} onPublish={publish} />
+        <BinHistory record={record} dark={dark} busy={Boolean(busy)} onRestore={restore} onPublish={publish} onRecordChanged={syncHistoryRecord} onHistoryDirtyChange={setHistoryDirty} />
       </Suspense>}
       {tab === "API" && <Suspense fallback={<p role="status">正在加载 API 文档…</p>}><BinApiPanel bin={{id: record.meta.id, etag: record.etag, visibility: record.meta.visibility, locked: record.meta.locked, expiresAt: record.meta.expiresAt}} /></Suspense>}
       {tab === "设置" && metadata && <form className="detail-form" onSubmit={event => { event.preventDefault(); saveSettings(); }}>

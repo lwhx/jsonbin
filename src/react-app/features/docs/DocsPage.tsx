@@ -1,4 +1,5 @@
-import {useState, useEffect} from 'react';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { FileDown } from 'lucide-react';
 import { DOC_SECTIONS,DOC_OPERATIONS,DOC_ERRORS,DOC_SCOPES } from './catalog';
 import { buildQuickStart, buildRequest, renderExample } from './examples';
@@ -13,17 +14,20 @@ export function LanguageSelect({value,onChange}:{value:ExampleLanguage;onChange:
 export function DocsPage() {
   const [activeTab, setActiveTab] = useState<"docs" | "debugger" | "openapi">("docs");
   const [language, setLanguage] = useState<ExampleLanguage>("curl");
-  const [openApiSpec, setOpenApiSpec] = useState<string>("");
   const origin = window.location.origin;
 
-  useEffect(() => {
-    if (activeTab === "openapi" && !openApiSpec) {
-      fetch("/api/v1/openapi.json")
-        .then((r) => r.json())
-        .then((data) => setOpenApiSpec(JSON.stringify(data, null, 2)))
-        .catch(() => setOpenApiSpec("无法加载 OpenAPI 规范。"));
-    }
-  }, [activeTab, openApiSpec]);
+  // 按需拉取 OpenAPI 规范，自动支持组件卸载取消与错误重试。
+  const openApiQuery = useQuery({
+    queryKey: ["openapi-spec"],
+    enabled: activeTab === "openapi",
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const response = await fetch("/api/v1/openapi.json", { credentials: "include", signal });
+      if (!response.ok) throw new Error(`无法加载 OpenAPI 规范（HTTP ${response.status}）。`);
+      const data = await response.json();
+      return JSON.stringify(data, null, 2);
+    },
+  });
 
   return (
     <section className="docs-page">
@@ -92,9 +96,18 @@ export function DocsPage() {
               在新标签页打开原始 JSON
             </a>
           </div>
-          <pre style={{ padding: "16px", background: "var(--border)", borderRadius: "6px", fontSize: "12px", overflow: "auto", maxHeight: "650px" }}>
-            {openApiSpec || "正在加载 OpenAPI 规范…"}
-          </pre>
+          {openApiQuery.isError ? (
+            <div className="detail-error" role="alert">
+              {openApiQuery.error instanceof Error ? openApiQuery.error.message : "无法加载 OpenAPI 规范。"}
+              <button type="button" className="secondary-button" onClick={() => void openApiQuery.refetch()}>
+                重试
+              </button>
+            </div>
+          ) : (
+            <pre style={{ padding: "16px", background: "var(--border)", borderRadius: "6px", fontSize: "12px", overflow: "auto", maxHeight: "650px" }}>
+              {openApiQuery.data ?? "正在加载 OpenAPI 规范…"}
+            </pre>
+          )}
         </div>
       ) : (
         <>

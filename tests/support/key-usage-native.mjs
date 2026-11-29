@@ -114,6 +114,7 @@ class FakeR2 {
   async list({prefix}) {return {objects:[...this.records.keys()].filter(k=>k.startsWith(prefix)).map(key=>({key})),truncated:false};}
 }
 const keyEnv = bucket => ({DATA:bucket,SESSION_SECRET:'c'.repeat(48)});
+const settlementNow = Date.parse('2026-10-09T00:30:00Z');
 
 test('key usage: R2 checkpoint uses CAS and preserves historical baseline without leaking private markers', async () => {
   const keys = await import('../../src/worker/storage/keys.ts');
@@ -122,8 +123,8 @@ test('key usage: R2 checkpoint uses CAS and preserves historical baseline withou
   const k='keys/'+created.key.id+'/meta.json', record=r2.records.get(k);
   record.value.usageTotal=117;record.value.usageDaily={'2026-10-08':9};record.value.lastUsedAt='2026-10-07T01:00:00.000Z';
   const afterCreateWrites=r2.writes;
-  assert.equal(await keys.applyAuthorizedUsageDay(env,created.key.id,'2026-10-08',3,'2026-10-08T23:20:00.000Z'),'applied');
-  assert.equal(await keys.applyAuthorizedUsageDay(env,created.key.id,'2026-10-08',3,'2026-10-08T23:20:00.000Z'),'already_applied');
+  assert.equal(await keys.applyAuthorizedUsageDay(env,created.key.id,'2026-10-08',3,'2026-10-08T23:20:00.000Z',settlementNow),'applied');
+  assert.equal(await keys.applyAuthorizedUsageDay(env,created.key.id,'2026-10-08',3,'2026-10-08T23:20:00.000Z',settlementNow),'already_applied');
   const updated=r2.records.get(k).value;
   assert.equal(updated.usageTotal,120);
   assert.equal(updated.usageDaily['2026-10-08'],12);
@@ -144,7 +145,7 @@ test('key usage: CAS contention never overwrites updated permissions or revocati
   const created=await keys.createKey(env,{name:'before',scopes:['bin:read']});
   const k='keys/'+created.key.id+'/meta.json';
   r2.beforeCAS=(key, records)=>{const cur=records.get(key);cur.version=String(Number(cur.version)+1);cur.value.name='changed';cur.value.scopes=['bin:create'];cur.value.revokedAt='2026-10-09T00:00:00.000Z';};
-  assert.equal(await keys.applyAuthorizedUsageDay(env,created.key.id,'2026-10-08',2,'2026-10-08T22:30:00.000Z'),'applied');
+  assert.equal(await keys.applyAuthorizedUsageDay(env,created.key.id,'2026-10-08',2,'2026-10-08T22:30:00.000Z',settlementNow),'applied');
   const saved=r2.records.get(k).value;
   assert.equal(r2.conflicts,1);
   assert.equal(saved.name,'changed');
@@ -152,7 +153,7 @@ test('key usage: CAS contention never overwrites updated permissions or revocati
   assert.equal(saved.revokedAt,'2026-10-09T00:00:00.000Z');
   assert.equal(saved.usageTotal,2);
   await keys.purgeKey(env,created.key.id);
-  assert.equal(await keys.applyAuthorizedUsageDay(env,created.key.id,'2026-10-07',1,null),'missing');
+  assert.equal(await keys.applyAuthorizedUsageDay(env,created.key.id,'2026-10-07',1,null,settlementNow),'missing');
   assert.equal(r2.records.has(k),false);
 });
 
@@ -218,4 +219,18 @@ test('key usage: dashboard text explicitly labels counters approximate and stale
   assert.match(ui,/使用统计为近似值/);
   assert.match(ui,/usageStatus/);
   assert.match(ui,/约/);
+});
+
+
+test('key usage: daily retention follows the supplied settlement clock, not the wall clock', async () => {
+  const keys = await import('../../src/worker/storage/keys.ts');
+  const r2 = new FakeR2(), env = keyEnv(r2);
+  const created = await keys.createKey(env, {name:'retention-clock',scopes:['bin:read']});
+  const record = r2.records.get('keys/'+created.key.id+'/meta.json');
+  record.value.usageDaily = {'2026-09-08':4,'2026-09-09':5};
+  record.value.usageTotal = 9;
+  assert.equal(await keys.applyAuthorizedUsageDay(env,created.key.id,'2026-10-08',3,null,settlementNow),'applied');
+  const saved = r2.records.get('keys/'+created.key.id+'/meta.json').value;
+  assert.deepEqual(saved.usageDaily,{'2026-09-09':5,'2026-10-08':3});
+  assert.equal(saved.usageTotal,12);
 });

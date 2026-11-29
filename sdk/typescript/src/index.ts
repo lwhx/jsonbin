@@ -1,18 +1,30 @@
-import { mapHttpError, JsonBinError } from "./errors.js";
+import { mapHttpError } from "./errors.js";
 import type {
   JsonBinOptions,
+  JsonSchema,
   BinRecord,
   BinMeta,
   BinVersionList,
   BinVersionRecord,
+  CollectionListItem,
+  CollectionRecord,
   CreateBinInput,
   JsonPatchOperation,
+  SchemaMeta,
+  SchemaRecord,
   SearchMetadataResult,
   TrashEntry,
 } from "./types.js";
 
 export * from "./errors.js";
 export * from "./types.js";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 对单个 URL 路径段进行编码，防止路径遍历与参数注入。 */
+function encodeSegment(value: string | number): string {
+  return encodeURIComponent(String(value));
+}
 
 export class JsonBinClient {
   private baseUrl: string;
@@ -43,15 +55,27 @@ export class JsonBinClient {
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    if (init.signal) {
-      init.signal.addEventListener("abort", () => controller.abort());
+    const externalSignal = init.signal;
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+
+    // 同步处理已预中止的外部信号，并在请求结束时清理监听器，避免监听器泄漏。
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
     }
 
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
     try {
+      const { ifMatch: _ifMatch, ifNoneMatch: _ifNoneMatch, ...fetchInit } = init;
       const res = await fetch(url, {
-        ...init,
+        ...fetchInit,
         headers,
+        // 显式禁止自动跟随重定向，防止 Authorization 凭据泄露。
+        redirect: "error",
         signal: controller.signal,
       });
 
@@ -78,6 +102,9 @@ export class JsonBinClient {
       return { data: body as T, etag, status: res.status, headers: res.headers };
     } finally {
       clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
     }
   }
 
@@ -93,32 +120,32 @@ export class JsonBinClient {
     },
 
     getById: async <T = unknown>(id: string, options?: { ifNoneMatch?: string }): Promise<BinRecord<T> | { modified: false; etag: string }> => {
-      const res = await this.request<BinRecord<T>>(`/bins/${encodeURIComponent(id)}`, { ifNoneMatch: options?.ifNoneMatch });
+      const res = await this.request<BinRecord<T>>(`/bins/${encodeSegment(id)}`, { ifNoneMatch: options?.ifNoneMatch });
       if (res.status === 304) return { modified: false, etag: res.etag };
       return res.data;
     },
 
     getBySlug: async <T = unknown>(slug: string, options?: { ifNoneMatch?: string }): Promise<BinRecord<T> | { modified: false; etag: string }> => {
-      const res = await this.request<BinRecord<T>>(`/b/${encodeURIComponent(slug)}`, { ifNoneMatch: options?.ifNoneMatch });
+      const res = await this.request<BinRecord<T>>(`/b/${encodeSegment(slug)}`, { ifNoneMatch: options?.ifNoneMatch });
       if (res.status === 304) return { modified: false, etag: res.etag };
       return res.data;
     },
 
     getPublishedById: async <T = unknown>(id: string, options?: { ifNoneMatch?: string }): Promise<BinRecord<T> | { modified: false; etag: string }> => {
-      const res = await this.request<BinRecord<T>>(`/bins/${encodeURIComponent(id)}/published`, { ifNoneMatch: options?.ifNoneMatch });
+      const res = await this.request<BinRecord<T>>(`/bins/${encodeSegment(id)}/published`, { ifNoneMatch: options?.ifNoneMatch });
       if (res.status === 304) return { modified: false, etag: res.etag };
       return res.data;
     },
 
     getPublishedBySlug: async <T = unknown>(slug: string, options?: { ifNoneMatch?: string }): Promise<BinRecord<T> | { modified: false; etag: string }> => {
-      const res = await this.request<BinRecord<T>>(`/b/${encodeURIComponent(slug)}/published`, { ifNoneMatch: options?.ifNoneMatch });
+      const res = await this.request<BinRecord<T>>(`/b/${encodeSegment(slug)}/published`, { ifNoneMatch: options?.ifNoneMatch });
       if (res.status === 304) return { modified: false, etag: res.etag };
       return res.data;
     },
 
     get: async <T = unknown>(idOrSlug: string, options?: { ifNoneMatch?: string }): Promise<BinRecord<T> | { modified: false; etag: string }> => {
-      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idOrSlug);
-      const path = isUuid ? `/bins/${idOrSlug}` : `/b/${idOrSlug}`;
+      const encoded = encodeSegment(idOrSlug);
+      const path = UUID_PATTERN.test(idOrSlug) ? `/bins/${encoded}` : `/b/${encoded}`;
       const res = await this.request<BinRecord<T>>(path, { ifNoneMatch: options?.ifNoneMatch });
       if (res.status === 304) {
         return { modified: false, etag: res.etag };
@@ -127,8 +154,8 @@ export class JsonBinClient {
     },
 
     getPublished: async <T = unknown>(idOrSlug: string, options?: { ifNoneMatch?: string }): Promise<BinRecord<T> | { modified: false; etag: string }> => {
-      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idOrSlug);
-      const path = isUuid ? `/bins/${idOrSlug}/published` : `/b/${idOrSlug}/published`;
+      const encoded = encodeSegment(idOrSlug);
+      const path = UUID_PATTERN.test(idOrSlug) ? `/bins/${encoded}/published` : `/b/${encoded}/published`;
       const res = await this.request<BinRecord<T>>(path, { ifNoneMatch: options?.ifNoneMatch });
       if (res.status === 304) {
         return { modified: false, etag: res.etag };
@@ -150,7 +177,7 @@ export class JsonBinClient {
       if (options.message) {
         headers["X-JSONBin-Message"] = encodeURIComponent(options.message);
       }
-      const res = await this.request<BinRecord<T>>(`/bins/${id}`, {
+      const res = await this.request<BinRecord<T>>(`/bins/${encodeSegment(id)}`, {
         method: "PUT",
         headers,
         ifMatch: options.etag,
@@ -159,8 +186,8 @@ export class JsonBinClient {
       return res.data;
     },
 
-    mergePatch: async <T = unknown>(id: string, patch: Record<string, unknown>, options: { etag: string }): Promise<BinRecord<T>> => {
-      const res = await this.request<BinRecord<T>>(`/bins/${id}`, {
+    mergePatch: async <T = unknown>(id: string, patch: unknown, options: { etag: string }): Promise<BinRecord<T>> => {
+      const res = await this.request<BinRecord<T>>(`/bins/${encodeSegment(id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/merge-patch+json" },
         ifMatch: options.etag,
@@ -170,7 +197,7 @@ export class JsonBinClient {
     },
 
     jsonPatch: async <T = unknown>(id: string, patch: JsonPatchOperation[], options: { etag: string }): Promise<BinRecord<T>> => {
-      const res = await this.request<BinRecord<T>>(`/bins/${id}`, {
+      const res = await this.request<BinRecord<T>>(`/bins/${encodeSegment(id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json-patch+json" },
         ifMatch: options.etag,
@@ -180,17 +207,17 @@ export class JsonBinClient {
     },
 
     publish: async (id: string, options: { version?: number; etag: string }): Promise<BinRecord> => {
-      const res = await this.request<BinRecord>(`/bins/${id}/publish`, {
+      const res = await this.request<BinRecord>(`/bins/${encodeSegment(id)}/publish`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         ifMatch: options.etag,
-        body: JSON.stringify({ version: options.version }),
+        body: JSON.stringify(options.version !== undefined ? { version: options.version } : {}),
       });
       return res.data;
     },
 
     rollback: async (id: string, options: { version: number; etag: string }): Promise<BinRecord> => {
-      const res = await this.request<BinRecord>(`/bins/${id}/rollback`, {
+      const res = await this.request<BinRecord>(`/bins/${encodeSegment(id)}/rollback`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         ifMatch: options.etag,
@@ -200,7 +227,7 @@ export class JsonBinClient {
     },
 
     clone: async (id: string, options: { etag: string }): Promise<BinRecord> => {
-      const res = await this.request<BinRecord>(`/bins/${id}/clone`, {
+      const res = await this.request<BinRecord>(`/bins/${encodeSegment(id)}/clone`, {
         method: "POST",
         ifMatch: options.etag,
       });
@@ -208,58 +235,66 @@ export class JsonBinClient {
     },
 
     delete: async (id: string, options?: { etag?: string }): Promise<{ ok: boolean }> => {
-      const res = await this.request<{ ok: boolean }>(`/bins/${id}`, {
+      const res = await this.request<{ ok: boolean }>(`/bins/${encodeSegment(id)}`, {
         method: "DELETE",
         ifMatch: options?.etag,
       });
       return res.data;
     },
 
-    listVersions: async (id: string): Promise<BinVersionList> => {
-      const res = await this.request<BinVersionList>(`/bins/${id}/versions`);
+    listVersions: async (id: string, options?: { limit?: number; before?: string }): Promise<BinVersionList> => {
+      const q = new URLSearchParams();
+      if (options?.limit !== undefined) q.set("limit", String(options.limit));
+      if (options?.before !== undefined) q.set("before", options.before);
+      const qs = q.toString();
+      const res = await this.request<BinVersionList>(`/bins/${encodeSegment(id)}/versions${qs ? `?${qs}` : ""}`);
       return res.data;
     },
 
     getVersion: async <T = unknown>(id: string, version: number): Promise<BinVersionRecord<T>> => {
-      const res = await this.request<BinVersionRecord<T>>(`/bins/${id}/versions/${version}`);
+      const res = await this.request<BinVersionRecord<T>>(`/bins/${encodeSegment(id)}/versions/${encodeSegment(version)}`);
       return res.data;
     },
   };
 
   readonly search = {
     metadata: async (query: string, options?: { type?: "all" | "bin" | "collection" | "schema"; limit?: number; cursor?: string }): Promise<SearchMetadataResult> => {
-      const type = options?.type ?? "all";
-      const limit = options?.limit ?? 20;
-      const cursor = options?.cursor ? `&cursor=${encodeURIComponent(options.cursor)}` : "";
-      const res = await this.request<SearchMetadataResult>(`/search?q=${encodeURIComponent(query)}&type=${type}&limit=${limit}${cursor}`);
+      const q = new URLSearchParams({
+        q: query,
+        type: options?.type ?? "all",
+        limit: String(options?.limit ?? 20),
+      });
+      if (options?.cursor) q.set("cursor", options.cursor);
+      const res = await this.request<SearchMetadataResult>(`/search?${q.toString()}`);
       return res.data;
     },
     content: async (query: string, mode?: "keys" | "all") => {
-      const qs = mode ? `&mode=${mode}` : "";
-      const res = await this.request<{ items: any[]; total: number }>(`/search/content?q=${encodeURIComponent(query)}${qs}`);
+      const q = new URLSearchParams({ q: query });
+      if (mode) q.set("mode", mode);
+      const res = await this.request<{ items: any[]; total: number }>(`/search/content?${q.toString()}`);
       return res.data;
     },
   };
 
   readonly collections = {
-    list: async (): Promise<{ items: any[]; total: number }> => {
-      const res = await this.request<{ items: any[]; total: number }>("/collections");
+    list: async (): Promise<{ items: CollectionListItem[]; total: number }> => {
+      const res = await this.request<{ items: CollectionListItem[]; total: number }>("/collections");
       return res.data;
     },
-    get: async (id: string): Promise<any> => {
-      const res = await this.request<any>(`/collections/${id}`);
+    get: async (id: string): Promise<CollectionRecord> => {
+      const res = await this.request<CollectionRecord>(`/collections/${encodeSegment(id)}`);
       return res.data;
     },
-    create: async (input: { name: string; description?: string }): Promise<any> => {
-      const res = await this.request<any>("/collections", {
+    create: async (input: { name: string; description?: string }): Promise<CollectionRecord> => {
+      const res = await this.request<CollectionRecord>("/collections", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
       });
       return res.data;
     },
-    update: async (id: string, input: { name?: string; description?: string }, options: { etag: string }): Promise<any> => {
-      const res = await this.request<any>(`/collections/${id}`, {
+    update: async (id: string, input: { name?: string; description?: string }, options: { etag: string }): Promise<CollectionRecord> => {
+      const res = await this.request<CollectionRecord>(`/collections/${encodeSegment(id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         ifMatch: options.etag,
@@ -267,8 +302,8 @@ export class JsonBinClient {
       });
       return res.data;
     },
-    delete: async (id: string, options: { etag: string }): Promise<{ ok: boolean }> => {
-      const res = await this.request<{ ok: boolean }>(`/collections/${id}`, {
+    delete: async (id: string, options: { etag: string }): Promise<{ ok: boolean; detached: number }> => {
+      const res = await this.request<{ ok: boolean; detached: number }>(`/collections/${encodeSegment(id)}`, {
         method: "DELETE",
         ifMatch: options.etag,
       });
@@ -277,24 +312,24 @@ export class JsonBinClient {
   };
 
   readonly schemas = {
-    list: async (): Promise<{ items: any[]; total: number }> => {
-      const res = await this.request<{ items: any[]; total: number }>("/schemas");
+    list: async (): Promise<{ items: SchemaMeta[]; total: number }> => {
+      const res = await this.request<{ items: SchemaMeta[]; total: number }>("/schemas");
       return res.data;
     },
-    get: async (id: string): Promise<any> => {
-      const res = await this.request<any>(`/schemas/${id}`);
+    get: async (id: string): Promise<SchemaRecord> => {
+      const res = await this.request<SchemaRecord>(`/schemas/${encodeSegment(id)}`);
       return res.data;
     },
-    create: async (input: { name: string; description?: string; schema: Record<string, unknown> }): Promise<any> => {
-      const res = await this.request<any>("/schemas", {
+    create: async (input: { name: string; description?: string; schema: JsonSchema }): Promise<SchemaRecord> => {
+      const res = await this.request<SchemaRecord>("/schemas", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
       });
       return res.data;
     },
-    update: async (id: string, input: { name?: string; description?: string; schema?: Record<string, unknown> }, options: { etag: string }): Promise<any> => {
-      const res = await this.request<any>(`/schemas/${id}`, {
+    update: async (id: string, input: { name: string; description?: string; schema: JsonSchema }, options: { etag: string }): Promise<SchemaRecord> => {
+      const res = await this.request<SchemaRecord>(`/schemas/${encodeSegment(id)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         ifMatch: options.etag,
@@ -303,14 +338,14 @@ export class JsonBinClient {
       return res.data;
     },
     delete: async (id: string, options: { etag: string }): Promise<{ ok: boolean }> => {
-      const res = await this.request<{ ok: boolean }>(`/schemas/${id}`, {
+      const res = await this.request<{ ok: boolean }>(`/schemas/${encodeSegment(id)}`, {
         method: "DELETE",
         ifMatch: options.etag,
       });
       return res.data;
     },
-    validate: async (id: string, value: unknown): Promise<{ valid: boolean; issues?: any[] }> => {
-      const res = await this.request<{ valid: boolean; issues?: any[] }>(`/schemas/${id}/validate`, {
+    validate: async (id: string, value: unknown): Promise<{ valid: boolean; issues?: any[]; revision: number }> => {
+      const res = await this.request<{ valid: boolean; issues?: any[]; revision: number }>(`/schemas/${encodeSegment(id)}/validate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ value }),
@@ -319,32 +354,29 @@ export class JsonBinClient {
     },
   };
 
-  // API key management is intentionally not exposed: those endpoints are
-  // Session-only and this client is Bearer-only, so such methods could only
-  // ever fail with 401 while implying they work.
+  // API Key 管理接口仅允许管理员 Session 调用，当前客户端仅面向 Bearer API Key，故不予暴露。
   readonly trash = {
     list: async (): Promise<{ items: TrashEntry[]; total: number }> => {
       const res = await this.request<{ items: TrashEntry[]; total: number }>("/trash/bins");
       return res.data;
     },
     restore: async (id: string, options: { etag: string }): Promise<BinRecord> => {
-      const res = await this.request<BinRecord>(`/trash/bins/${id}/restore`, {
+      const res = await this.request<BinRecord>(`/trash/bins/${encodeSegment(id)}/restore`, {
         method: "POST",
         ifMatch: options.etag,
       });
       return res.data;
     },
     purge: async (id: string, options: { etag: string }): Promise<{ ok: boolean }> => {
-      const res = await this.request<{ ok: boolean }>(`/trash/bins/${id}`, {
+      const res = await this.request<{ ok: boolean }>(`/trash/bins/${encodeSegment(id)}`, {
         method: "DELETE",
         ifMatch: options.etag,
       });
       return res.data;
     },
     /**
-     * Permanently purge the explicit client-approved snapshots only. The API
-     * deliberately has no "empty everything" form: each item carries the ETag
-     * of the trash entry the caller confirmed.
+     * 仅永久清理调用方显式确认的快照列表。API 刻意不提供“一键清空全部”形式，
+     * 每条记录都必须携带调用方确认过的回收站 ETag。
      */
     purgeMany: async (items: Array<{ id: string; etag: string }>): Promise<{ results: Array<{ id: string; status: number }> }> => {
       const res = await this.request<{ results: Array<{ id: string; status: number }> }>("/trash/bins/purge", {

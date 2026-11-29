@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createKey, KeyApiError, listKeys, purgeKey, revealKeyToken, revokeKey, scopes, scopeLabels, updateKey } from "./api";
 import type { ApiKey, ApiScope } from "./api";
@@ -23,7 +23,7 @@ export function KeysPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) =>
   const [revealed, setRevealed] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false), [error, setError] = useState<Error | null>(null), [notice, setNotice] = useState("");
   const dirty = Boolean(editing) || Boolean(name || expiration || rateLimitText || resourceMode !== "all" || binIdsText || collectionIdsText || JSON.stringify(selected) !== JSON.stringify(defaultScopes));
-  useEffect(() => { onDirtyChange(dirty || busy); }, [dirty, busy, onDirtyChange]);
+  useLayoutEffect(() => { onDirtyChange(dirty || busy); }, [dirty, busy, onDirtyChange]);
   useEffect(() => {
     if (!dirty && !busy) return;
     const prevent = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };

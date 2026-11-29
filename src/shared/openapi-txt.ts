@@ -90,7 +90,7 @@ function responseDetails(raw: unknown): string[] {
 
 function operationCurl(method: string, path: string, operation: ObjectValue, security: unknown): string {
   const params = Array.isArray(operation.parameters) ? operation.parameters : [];
-  const pathWithFields = path.replace(/\{([^}]+)\}/g, (_match, name: string) => "<" + name + ">");
+  const pathWithFields = path === "/" ? "" : path.replace(/\{([^}]+)\}/g, (_match, name: string) => "<" + name + ">");
   const query = params.map(asObject).filter(p => p.in === "query" && p.required === true)
     .map(p => encodeURIComponent(asString(p.name)) + "=<" + asString(p.name) + ">");
   const url = '"$JSONBIN_BASE_URL/api/v1' + pathWithFields +

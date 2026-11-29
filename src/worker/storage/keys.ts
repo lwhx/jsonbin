@@ -29,7 +29,7 @@ export type ApiKey = {
 type StoredKey = Omit<ApiKey, "revealable"> & {
   digest: string;
   digestAlgorithm: "sha256" | "hmac-sha256";
-  tokenEncryption?: "aes-gcm-v1";
+  tokenEncryption?: "aes-gcm-v1" | "aes-gcm-v2";
   tokenIv?: string;
   tokenCiphertext?: string;
   /** Private, bounded idempotency checkpoint for approximate KV usage settlement. */
@@ -54,7 +54,7 @@ function publicKey(stored: StoredKey): ApiKey {
     resourceAccess: stored.resourceAccess ?? { mode: "all" },
     usageTotal: stored.usageTotal ?? 0,
     usageDaily: stored.usageDaily ?? {},
-    revealable: Boolean(stored.tokenEncryption === "aes-gcm-v1" && stored.tokenIv && stored.tokenCiphertext)
+    revealable: Boolean((stored.tokenEncryption === "aes-gcm-v1" || stored.tokenEncryption === "aes-gcm-v2") && stored.tokenIv && stored.tokenCiphertext)
   };
 }
 function tokenId(token: string) {
@@ -70,26 +70,41 @@ async function tokenDigest(env: Env, token: string, algorithm: StoredKey["digest
   if (algorithm !== "sha256") return null;
   return base64UrlEncode(await crypto.subtle.digest("SHA-256", encoder.encode(token)));
 }
-async function tokenEncryptionKey(env: Env) {
+/** 标准 HKDF-SHA256 派生新密钥，同时保留旧 SHA-256 派生仅用于兼容历史密文解密。 */
+async function tokenEncryptionKeyHkdf(env: Env) {
+  if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32) throw new Error("token_encryption_unavailable");
+  const baseKey = await crypto.subtle.importKey("raw", encoder.encode(env.SESSION_SECRET), { name: "HKDF" }, false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: encoder.encode("jsonbin/api-key/salt/v2"), info: encoder.encode("jsonbin/api-key/aes-gcm/v2") },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+async function legacyTokenEncryptionKey(env: Env) {
   if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32) throw new Error("token_encryption_unavailable");
   const material = await crypto.subtle.digest("SHA-256", encoder.encode(`jsonbin/api-key/aes-gcm/v1\0${env.SESSION_SECRET}`));
-  return crypto.subtle.importKey("raw", material, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  return crypto.subtle.importKey("raw", material, { name: "AES-GCM" }, false, ["decrypt"]);
 }
 async function encryptToken(env: Env, id: string, token: string) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv, additionalData: encoder.encode(`jsonbin/api-key/${id}`) },
-    await tokenEncryptionKey(env),
+    await tokenEncryptionKeyHkdf(env),
     encoder.encode(token),
   );
-  return { tokenEncryption: "aes-gcm-v1" as const, tokenIv: base64UrlEncode(iv), tokenCiphertext: base64UrlEncode(ciphertext) };
+  return { tokenEncryption: "aes-gcm-v2" as const, tokenIv: base64UrlEncode(iv), tokenCiphertext: base64UrlEncode(ciphertext) };
 }
 async function decryptToken(env: Env, stored: StoredKey) {
-  if (stored.tokenEncryption !== "aes-gcm-v1" || !stored.tokenIv || !stored.tokenCiphertext) return null;
+  if ((stored.tokenEncryption !== "aes-gcm-v2" && stored.tokenEncryption !== "aes-gcm-v1") || !stored.tokenIv || !stored.tokenCiphertext) return null;
   try {
+    const key = stored.tokenEncryption === "aes-gcm-v2"
+      ? await tokenEncryptionKeyHkdf(env)
+      : await legacyTokenEncryptionKey(env);
     const plaintext = await crypto.subtle.decrypt(
       { name: "AES-GCM", iv: base64UrlDecode(stored.tokenIv), additionalData: encoder.encode(`jsonbin/api-key/${stored.id}`) },
-      await tokenEncryptionKey(env),
+      key,
       base64UrlDecode(stored.tokenCiphertext),
     );
     const token = decoder.decode(plaintext);
@@ -239,13 +254,16 @@ export function authorizeApiKey(initial: NonNullable<Awaited<ReturnType<typeof r
  * The marker and counts are committed atomically through the R2 ETag CAS. */
 export async function applyAuthorizedUsageDay(
   env: Env, keyId: string, utcDay: string, increment: number, lastAuthorizedAt: string | null,
+  nowMs = Date.now(),
 ): Promise<"applied" | "already_applied" | "missing" | "busy"> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(utcDay) || !Number.isSafeInteger(increment) || increment < 0) return "busy";
   const bucket = requireDataBucket(env);
   const path = keyPath(keyId);
-  const today = new Date().toISOString().slice(0, 10);
-  const cutoffDaily = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-  const cutoffApplied = new Date(Date.now() - 34 * 86400000).toISOString().slice(0, 10);
+  // 统一使用同一参考时钟计算当日与保留窗口，便于测试复现与避免跨午夜漂移
+  if (!Number.isFinite(nowMs)) return "busy";
+  const today = new Date(nowMs).toISOString().slice(0, 10);
+  const cutoffDaily = new Date(nowMs - 30 * 86400000).toISOString().slice(0, 10);
+  const cutoffApplied = new Date(nowMs - 34 * 86400000).toISOString().slice(0, 10);
   for (let attempt = 0; attempt < 8; attempt++) {
     const current = await getJson<StoredKey>(bucket, path);
     if (!current) return "missing";

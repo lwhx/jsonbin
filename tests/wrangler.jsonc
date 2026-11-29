@@ -42,5 +42,8 @@
       "type": "durable-object",
       "storage": "sqlite"
     }
+  },
+  "vars": {
+    "WEBHOOK_ALLOW_PRIVATE_URLS": "1"
   }
 }

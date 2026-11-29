@@ -4,6 +4,20 @@ export type JsonBinOptions = {
   timeoutMs?: number;
 };
 
+/** JSON Schema 定义支持标准对象 Schema 与布尔 Schema（true/false）。 */
+export type JsonSchema = boolean | Record<string, unknown>;
+
+export type HistoryPolicy = {
+  mode: "all" | "count" | "time" | "both";
+  maxVersions: number | null;
+  maxAgeDays: number | null;
+  graceHours: number;
+  protectCurrent: true;
+  protectPublished: true;
+  protectPinned: true;
+  skipLocked: true;
+};
+
 export type BinMeta = {
   id: string;
   name: string;
@@ -20,6 +34,8 @@ export type BinMeta = {
   publishedVersion?: number | null;
   publishedAt?: string | null;
   contentSearchMode?: "off" | "keys" | "all";
+  historyPolicy?: HistoryPolicy;
+  versionPins?: number[];
   size: number;
   locked: boolean;
   schemaLocked: boolean;
@@ -34,7 +50,7 @@ export type BinRecord<T = unknown> = {
   etag: string;
 };
 
-/** Flat version object returned by getVersion (not wrapped in meta/value). */
+/** getVersion 返回的扁平版本对象（不包裹 meta/value）。 */
 export type BinVersionRecord<T = unknown> = {
   id: string;
   version: number;
@@ -55,16 +71,17 @@ export type BinVersionList = {
   items: BinVersionSummary[];
   currentVersion: number;
   total: number;
+  nextCursor?: string | null;
 };
 
-/** Metadata search pages by cursor; there is no total count. */
+/** 元数据搜索使用游标分页，无 total 字段；无下一页时 nextCursor 为 null。 */
 export type SearchMetadataResult = {
   items: Array<Record<string, unknown> & { id: string; type: string }>;
-  nextCursor?: string;
+  nextCursor: string | null;
   source: "kv" | "r2";
 };
 
-/** A trashed Bin snapshot: restore/purge require its exact ETag. */
+/** 回收站中的 Bin 快照：恢复与彻底删除均需提供其精确 ETag。 */
 export type TrashEntry = {
   meta: BinMeta & { deletedAt: string };
   etag: string;
@@ -82,6 +99,7 @@ export type CreateBinInput<T = unknown> = {
   visibility?: "private" | "public";
   collectionId?: string | null;
   schemaId?: string | null;
+  schemaRevision?: number | null;
   schemaLocked?: boolean;
   expiresAt?: string | null;
 };
@@ -94,22 +112,38 @@ export type JsonPatchOperation =
   | { op: "copy"; from: string; path: string }
   | { op: "test"; path: string; value: unknown };
 
-export type CollectionRecord = {
+export type CollectionMeta = {
   id: string;
   name: string;
   description: string;
-  etag: string;
+  slug: string;
   createdAt: string;
   updatedAt: string;
+  status: "active" | "deleting" | "deleted";
+};
+
+export type CollectionListItem = CollectionMeta & {
+  binCount: number;
+};
+
+export type CollectionRecord = {
+  meta: CollectionMeta;
+  etag: string;
+  binCount?: number;
+};
+
+export type SchemaMeta = {
+  id: string;
+  name: string;
+  description: string;
+  currentRevision: number;
+  createdAt: string;
+  updatedAt: string;
+  status: "active" | "deleted";
 };
 
 export type SchemaRecord = {
-  id: string;
-  name: string;
-  description: string;
-  schema: Record<string, unknown>;
-  revision: number;
+  meta: SchemaMeta;
+  schema: JsonSchema;
   etag: string;
-  createdAt: string;
-  updatedAt: string;
 };

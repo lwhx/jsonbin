@@ -7,15 +7,17 @@ import { version } from "../../package.json";
  * - security: []     -> anonymous-capable endpoints (public Bin reads, health, auth flows)
  */
 const SESSION_ONLY = [{ CookieAuth: [] }];
+const BEARER_ONLY = [{ BearerAuth: [] }];
 const SESSION_OR_BEARER = [{ CookieAuth: [] }, { BearerAuth: [] }];
 const PUBLIC: Record<string, never>[] = [];
 
 const etagParameter = { name: "If-Match", in: "header", required: true, schema: { type: "string" }, description: "当前快照 ETag（条件写入前置）" };
 const optionalEtagParameter = { name: "If-Match", in: "header", required: false, schema: { type: "string" } };
+const optionalMessageParameter = { name: "X-JSONBin-Message", in: "header", required: false, schema: { type: "string" }, description: "可选的版本变更说明（URL 编码）" };
 const idParameter = { name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } };
 const slugParameter = { name: "slug", in: "path", required: true, schema: { type: "string" } };
 
-type Security = typeof SESSION_ONLY | typeof SESSION_OR_BEARER | typeof PUBLIC;
+type Security = typeof SESSION_ONLY | typeof BEARER_ONLY | typeof SESSION_OR_BEARER | typeof PUBLIC;
 
 function op(summary: string, options: {
   security?: Security;
@@ -45,6 +47,20 @@ const jsonBody = (schema: Record<string, unknown>) => ({
   content: { "application/json": { schema } },
 });
 
+const historyPolicyBody = {
+  type: "object",
+  required: ["mode", "maxVersions", "maxAgeDays", "graceHours", "protectCurrent", "protectPublished", "protectPinned", "skipLocked"],
+  properties: {
+    mode: { type: "string", enum: ["all", "count", "time", "both"] },
+    maxVersions: { type: ["integer", "null"], minimum: 1, maximum: 10000 },
+    maxAgeDays: { type: ["integer", "null"], minimum: 1, maximum: 3650 },
+    graceHours: { type: "integer", minimum: 1, maximum: 720 },
+    protectCurrent: { const: true },
+    protectPublished: { const: true },
+    protectPinned: { const: true },
+    skipLocked: { const: true },
+  },
+};
 const ok = (description = "成功") => ({ "200": { description } });
 const created = (description = "创建成功") => ({ "201": { description } });
 const notFound = { "404": { description: "未找到" } };
@@ -111,7 +127,7 @@ export function generateOpenApiSpec(): Record<string, unknown> {
         patch: op("修改系统默认设置", {
           security: SESSION_ONLY,
           parameters: [etagParameter],
-          requestBody: jsonBody({ type: "object", properties: { defaultVisibility: { type: "string", enum: ["private", "public"] }, defaultTtlSeconds: { type: "integer", nullable: true } } }),
+          requestBody: jsonBody({ type: "object", properties: { defaultVisibility: { type: "string", enum: ["private", "public"] }, defaultTtlSeconds: { type: "integer", nullable: true }, defaultHistoryPolicy: historyPolicyBody } }),
           responses: { ...ok(), "428": { description: "缺少 If-Match" } },
         }),
       },
@@ -164,8 +180,9 @@ export function generateOpenApiSpec(): Record<string, unknown> {
       },
       "/search/content": {
         get: op("Bin JSON 内容深度搜索", {
-          security: SESSION_ONLY,
-          description: "仅扫描 contentSearchMode 非 off 的活跃 Bin；路径遵循 RFC 6901 JSON Pointer 转义",
+          security: SESSION_OR_BEARER,
+          scopes: "bin:read",
+          description: "仅扫描 contentSearchMode 非 off 且当前凭据有权访问的活跃 Bin；路径遵循 RFC 6901 JSON Pointer 转义",
           parameters: [
             { name: "q", in: "query", required: true, schema: { type: "string" } },
             { name: "mode", in: "query", schema: { type: "string", enum: ["keys", "all"] } },
@@ -209,26 +226,35 @@ export function generateOpenApiSpec(): Record<string, unknown> {
       },
       "/mcp": {
         post: op("Remote MCP Streamable HTTP POST 端点", {
-          security: SESSION_OR_BEARER,
+          security: BEARER_ONLY,
+          description: "仅接受 Bearer API Key（受 rateLimitPerMinute 限流约束），不接受管理 Session Cookie",
         }),
         get: op("Remote MCP 无状态服务器不提供服务端推送流，固定 405", {
-          security: SESSION_OR_BEARER,
+          security: BEARER_ONLY,
           responses: { "405": { description: "method_not_allowed，仅支持 POST" } },
         }),
         delete: op("Remote MCP 无状态服务器没有会话可终止，固定 405", {
-          security: SESSION_OR_BEARER,
+          security: BEARER_ONLY,
           responses: { "405": { description: "method_not_allowed，仅支持 POST" } },
         }),
       },
       "/mcp/sse": {
-        get: op("Remote MCP SSE 长连接端点", {
-          security: SESSION_OR_BEARER,
-        }),
+        get: {
+          ...op("已移除的旧版 Remote MCP SSE 端点（固定 410）", {
+            security: PUBLIC,
+            responses: { "410": { description: "legacy_sse_removed，请改用 POST /api/v1/mcp" } },
+          }),
+          deprecated: true,
+        },
       },
       "/mcp/message": {
-        post: op("Remote MCP SSE 消息下发回执端点", {
-          security: SESSION_OR_BEARER,
-        }),
+        post: {
+          ...op("已移除的旧版 Remote MCP SSE 消息端点（固定 410）", {
+            security: PUBLIC,
+            responses: { "410": { description: "legacy_sse_removed，请改用 POST /api/v1/mcp" } },
+          }),
+          deprecated: true,
+        },
       },
       "/auth/config": {
         get: op("认证方式配置", { security: PUBLIC }),
@@ -350,7 +376,7 @@ export function generateOpenApiSpec(): Record<string, unknown> {
         }),
         put: op("全量更新数据仓 JSON 内容", {
           scopes: "bin:update",
-          parameters: [idParameter, etagParameter],
+          parameters: [idParameter, optionalEtagParameter, optionalMessageParameter],
           requestBody: jsonBody({ type: "object", required: ["value"], properties: { value: {} } }),
           responses: { ...ok("生成不可变新版本"), "412": { description: "ETag 冲突" }, "423": { description: "已锁定" } },
         }),
@@ -418,9 +444,25 @@ export function generateOpenApiSpec(): Record<string, unknown> {
         }),
       },
       "/bins/{id}/versions": {
-        get: op("列出历史版本", { scopes: "history:read", parameters: [idParameter] }),
+        get: op("列出历史版本", { scopes: "history:read", parameters: [idParameter, { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100 } }, { name: "before", in: "query", schema: { type: "integer" }, description: "上一页 nextCursor；必须同时提供 limit" }] }),
+      },
+      "/bins/{id}/versions/stats": {
+        get: op("历史版本统计与清理候选", { security: SESSION_ONLY, parameters: [idParameter], responses: { ...ok(), ...notFound, "503": { description: "history_scan_limit / history_policy_unavailable" } } }),
+      },
+      "/bins/{id}/versions/policy": {
+        patch: op("修改单 Bin 历史保留策略", { security: SESSION_ONLY, parameters: [idParameter, etagParameter], requestBody: jsonBody(historyPolicyBody), responses: { ...ok(), "409": { description: "history_prune_pending" }, "412": { description: "ETag 冲突" }, "422": { description: "策略参数无效" }, "423": { description: "数据仓已锁定" }, "428": { description: "缺少 If-Match" } } }),
+      },
+      "/bins/{id}/versions/prune/preview": {
+        post: op("预览最多 100 个可清理历史版本", { security: SESSION_ONLY, parameters: [idParameter], responses: { ...ok(), ...notFound, "503": { description: "history_scan_limit" } } }),
+      },
+      "/bins/{id}/versions/prune": {
+        post: op("按预览及 ETag 清理指定候选", { security: SESSION_ONLY, parameters: [idParameter, etagParameter], requestBody: jsonBody({ type: "object", required: ["versions"], properties: { versions: { type: "array", minItems: 1, maxItems: 100, items: { type: "integer", minimum: 1 } } } }), responses: { ...ok(), "409": { description: "候选已受保护或变化" }, "412": { description: "ETag 冲突" }, "422": { description: "参数校验失败" }, "423": { description: "数据仓已锁定" }, "428": { description: "缺少 If-Match" } } }),
+      },
+      "/bins/{id}/versions/prune/resume": {
+        post: op("继续已登记的历史清理", { security: SESSION_ONLY, parameters: [idParameter, etagParameter], responses: { ...ok(), "412": { description: "ETag 冲突" }, "423": { description: "数据仓已锁定" }, "428": { description: "缺少 If-Match" } } }),
       },
       "/bins/{id}/versions/{version}": {
+        patch: op("保护或解除保护历史版本", { security: SESSION_ONLY, parameters: [idParameter, { name: "version", in: "path", required: true, schema: { type: "integer", minimum: 1 } }, etagParameter], requestBody: jsonBody({ type: "object", required: ["pinned"], properties: { pinned: { type: "boolean" } } }), responses: { ...ok(), ...notFound, "409": { description: "history_prune_pending" }, "412": { description: "ETag 冲突" }, "422": { description: "参数校验失败" }, "423": { description: "数据仓已锁定" }, "428": { description: "缺少 If-Match" } } }),
         get: op("读取不可变历史版本", { scopes: "history:read", parameters: [idParameter, { name: "version", in: "path", required: true, schema: { type: "integer" } }] }),
       },
       "/bins/{id}/versions/{version}/restore": {
