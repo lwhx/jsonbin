@@ -1,5 +1,6 @@
 import type { BinRecord, MetadataInput, BinVersionRecord, BinVersionList } from "./types";
 
+import type { HistoryPolicy } from '../../../shared/history-policy.ts';
 import type { SchemaIssue } from "../schemas/api";
 
 const endpoint = "/api/v1/bins";
@@ -79,8 +80,9 @@ export async function removeBin(id: string, base = endpoint, etag?: string) {
   await request(`${base}/${encodeURIComponent(id)}`, { method: "DELETE", headers: etag ? { "If-Match": etag } : undefined });
 }
 
-export async function listBinVersions(id: string, base = endpoint, signal?: AbortSignal): Promise<BinVersionList> {
-  return (await request(`${base}/${encodeURIComponent(id)}/versions`, { signal })).json();
+export async function listBinVersions(id: string, base = endpoint, signal?: AbortSignal, page?: {limit:number;before?:string}): Promise<BinVersionList> {
+  const params = page ? '?' + new URLSearchParams({limit:String(page.limit),...(page.before?{before:page.before}:{})}) : '';
+  return (await request(`${base}/${encodeURIComponent(id)}/versions${params}`, { signal })).json();
 }
 export async function getBinVersion(id: string, version: number, base = endpoint, signal?: AbortSignal): Promise<BinVersionRecord> {
   const response = await request(`${base}/${encodeURIComponent(id)}/versions/${version}`, { signal });
@@ -91,4 +93,13 @@ export async function restoreBinVersion(id: string, version: number, etag: strin
   return recordResponse(await request(`${base}/${encodeURIComponent(id)}/versions/${version}/restore`, {
     method: "POST", headers: { "If-Match": etag },
   }));
+}
+
+export type HistoryPreview = {etag:string;policy:HistoryPolicy;legacy:boolean;pinnedVersions:number[];pending:number;total:number;storedBytes:number;reclaimableBytes:number;eligibleCount:number;candidates:BinVersionList['items']};
+export async function historyStats(id:string,signal?:AbortSignal):Promise<HistoryPreview> {
+  return (await request(endpoint+'/'+encodeURIComponent(id)+'/versions/stats',{signal})).json();
+}
+export async function changeHistory(id:string,action:'policy'|'prune'|'prune/resume'|number,etag:string,body?:unknown) {
+  const method=action==='policy'||typeof action==='number'?'PATCH':'POST';
+  return (await request(endpoint+'/'+encodeURIComponent(id)+'/versions/'+action,{method,headers:{'Content-Type':'application/json','If-Match':etag},...(body===undefined?{}:{body:JSON.stringify(body)})})).json();
 }

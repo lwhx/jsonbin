@@ -5,6 +5,7 @@ export const ACTIVITY_ACTIONS = {
   'auth.login_succeeded': ['auth', '登录成功'], 'auth.login_failed': ['auth', '登录失败'],
   'bin.created': ['bin', '创建数据仓'], 'bin.updated': ['bin', '更新数据仓 JSON'],
   'bin.metadata_updated': ['bin', '修改数据仓设置'], 'bin.version_restored': ['bin', '恢复历史版本'],
+  'bin.history_pruned': ['bin', '清理历史版本'], 'bin.history_policy_updated': ['bin', '修改历史保留策略'], 'bin.history_pin_updated': ['bin', '修改版本保护'],
   'bin.deleted': ['bin', '删除数据仓'], 'bin.restored': ['bin', '恢复数据仓'],
   'bin.purged': ['bin', '永久删除数据仓'], 'bin.expired': ['bin', '数据仓到期归档'],
   'collection.created': ['collection', '创建集合'], 'collection.updated': ['collection', '修改集合'], 'collection.deleted': ['collection', '删除集合'],

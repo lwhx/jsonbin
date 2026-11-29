@@ -1,4 +1,6 @@
 import { auditRequest } from "../activity";
+import { historyPolicySchema } from '../../shared/history-policy.ts';
+import { previewHistory, setHistoryPolicy, setVersionPin, pruneHistory, resumeHistoryPrune } from '../storage/history';
 import { publicCurrentJsonResponse } from "../lib/public-bin-response";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
@@ -217,9 +219,43 @@ async function parseBoundedBody<T = unknown>(c: { req: { raw: Request } }, limit
 }
 
 app.get("/:id/versions", requireAccess("history:read"), checkBinMutationAccess, async (c) => {
-  const versions = await listBinVersions(c.env, c.req.param("id"));
+  const limit = c.req.query('limit'), before = c.req.query('before');
+  if (limit !== undefined && (!/^\d+$/.test(limit) || Number(limit)<1 || Number(limit)>100)) return c.json({error:'invalid_query'},400);
+  if (before !== undefined && (limit===undefined || parseVersion(before)===null)) return c.json({error:'invalid_query'},400);
+  const versions = await listBinVersions(c.env, c.req.param("id"), limit === undefined ? undefined : 20);
   if (!versions) return c.json({ error: "not_found" }, 404);
-  return c.json(versions);
+  if (limit===undefined) return c.json(versions); // legacy SDK/CLI/MCP contract
+  const eligible = versions.items.filter(v=>before===undefined || v.version<Number(before));
+  const items = eligible.slice(0,Number(limit));
+  return c.json({...versions,items,nextCursor:eligible.length>items.length?String(items.at(-1)!.version):null});
+});
+
+// All destructive history administration is Session-only, never Bearer.
+app.get('/:id/versions/stats',managementSession,async c=>c.json(await previewHistory(c.env,c.req.param('id'))));
+app.patch('/:id/versions/policy',managementSession,async c=>{
+  const input=historyPolicySchema.safeParse(await parseBoundedBody(c,BINS_META_LIMIT));
+  if (!input.success) return c.json({error:'validation_failed'},422);
+  const result=await setHistoryPolicy(c.env,c.req.param('id'),input.data,c.req.header('If-Match')??'');
+  await auditRequest(c,'bin.history_policy_updated',c.req.param('id')); return c.json(result);
+});
+app.post('/:id/versions/prune/preview',managementSession,async c=>c.json(await previewHistory(c.env,c.req.param('id'))));
+app.post('/:id/versions/prune',managementSession,async c=>{
+  const input=z.object({versions:z.array(z.number().int().positive().max(Number.MAX_SAFE_INTEGER)).min(1).max(100)}).strict().safeParse(await parseBoundedBody(c,BINS_META_LIMIT));
+  if (!input.success) return c.json({error:'validation_failed'},422);
+  const result=await pruneHistory(c.env,c.req.param('id'),input.data.versions,c.req.header('If-Match')??'');
+  await auditRequest(c,'bin.history_pruned',c.req.param('id')); return c.json(result);
+});
+app.post('/:id/versions/prune/resume',managementSession,async c=>{
+  const result=await resumeHistoryPrune(c.env,c.req.param('id'),c.req.header('If-Match')??'');
+  if (result.deleted) await auditRequest(c,'bin.history_pruned',c.req.param('id'));
+  return c.json(result);
+});
+app.patch('/:id/versions/:version',managementSession,async c=>{
+  const version=parseVersion(c.req.param('version'));
+  const input=z.object({pinned:z.boolean()}).strict().safeParse(await parseBoundedBody(c,BINS_META_LIMIT));
+  if (version===null || !input.success) return c.json({error:'validation_failed'},422);
+  const result=await setVersionPin(c.env,c.req.param('id'),version,input.data.pinned,c.req.header('If-Match')??'');
+  await auditRequest(c,'bin.history_pin_updated',c.req.param('id')); return c.json(result);
 });
 
 app.get("/:id/versions/:version", requireAccess("history:read"), checkBinMutationAccess, async (c) => {

@@ -1,4 +1,5 @@
 import type { JsonSchema } from './schema-validation.ts';
+import type { HistoryPolicy } from './history-policy.ts';
 import type { UserDefaults } from './system.ts';
 export type BackupCollectionMeta = { id: string; name: string; description: string; slug: string; status: 'active' | 'deleted'; createdAt: string; updatedAt: string };
 export type BackupSchemaMeta = { id: string; name: string; description: string; currentRevision: number; status: 'active' | 'deleted'; createdAt: string; updatedAt: string };
@@ -19,6 +20,8 @@ export type BackupBinMeta = {
   favorite?: boolean;
   pinned?: boolean;
   contentSearchMode?: 'off' | 'keys' | 'all';
+  historyPolicy?: HistoryPolicy;
+  versionPins?: number[];
   publishedVersion?: number | null;
   publishedAt?: string | null;
   createdAt: string;

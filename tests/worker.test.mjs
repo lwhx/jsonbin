@@ -2406,3 +2406,37 @@ test('key usage: 1000 authorized Bearer reads avoid R2 usage writes and keep aut
   assert.equal(Object.hasOwn(admin, 'usageAppliedDays'), false);
   assert.equal((await h.request('/bins', {headers:{ Authorization:'Bearer invalid-token'}},env)).status, 401);
 });
+
+test('history retention defaults, protection, no-op and cleanup CAS', async () => {
+  const bin=await create({a:1,b:2}), path='/bins/'+bin.meta.id;
+  assert.equal(bin.meta.historyPolicy.maxVersions,50);
+  assert.equal(bin.meta.historyPolicy.graceHours,72);
+  const noop=await (await request(path,{method:'PUT',etag:bin.etag,value:{value:{b:2,a:1}}})).json();
+  assert.equal(noop.meta.currentVersion,1);assert.equal(noop.etag,bin.etag);
+  // Age deterministic fixture snapshots without waiting 72 hours.
+  const old=new Date(Date.now()-96*3600000).toISOString();
+  let last=bin;
+  for(let i=2;i<=6;i++){
+    last=await (await request(path,{method:'PUT',etag:last.etag,value:{value:{n:i}}})).json();
+    await bucket.put('bins/'+bin.meta.id+'/versions/'+String(i).padStart(6,'0')+'.json',JSON.stringify(last.value),{customMetadata:{originalUploadedAt:old}});
+  }
+  await bucket.put('bins/'+bin.meta.id+'/versions/000001.json',JSON.stringify(bin.value),{customMetadata:{originalUploadedAt:old}});
+  const policy={...bin.meta.historyPolicy,maxVersions:1};
+  assert.equal((await request(path+'/versions/policy',{method:'PATCH',etag:last.etag,value:policy})).status,200);
+  last=await (await request(path)).json();
+  assert.equal((await request(path+'/versions/1',{method:'PATCH',etag:last.etag,value:{pinned:true}})).status,200);
+  last=await (await request(path)).json();
+  assert.equal((await request(path+'/publish',{method:'POST',etag:last.etag,value:{version:2}})).status,200);
+  const preview=await (await request(path+'/versions/stats')).json();
+  assert.deepEqual(preview.candidates.map(v=>v.version),[3,4]);
+  assert.equal((await request(path+'/versions/prune',{method:'POST',etag:preview.etag,value:{versions:[1]}})).status,409);
+  assert.equal((await request(path+'/versions/prune',{method:'POST',etag:preview.etag,value:{versions:[3,4]},authenticated:false})).status,401);
+  const result=await (await request(path+'/versions/prune',{method:'POST',etag:preview.etag,value:{versions:[3,4]}})).json();
+  assert.deepEqual(result,{deleted:2,pending:false});
+  assert.equal(await bucket.get('bins/'+bin.meta.id+'/versions/000003.json'),null);
+  for(const n of [1,2,5,6])assert.ok(await bucket.get('bins/'+bin.meta.id+'/versions/'+String(n).padStart(6,'0')+'.json'));
+  const page=await (await request(path+'/versions?limit=2')).json();
+  assert.deepEqual(page.items.map(v=>v.version),[6,5]);assert.equal(page.nextCursor,'5');
+  const next=await (await request(path+'/versions?limit=2&before=5')).json();assert.deepEqual(next.items.map(v=>v.version),[2,1]);
+  assert.equal((await request(path+'/versions/3')).status,404);
+});

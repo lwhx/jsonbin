@@ -2,6 +2,7 @@ import systemRoutes from './routes/system';
 import searchRoutes from './routes/search';
 import { recordActivity } from "./activity";
 import { pruneActivity } from "./storage/activity";
+import { sweepHistory } from './storage/history';
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { secureHeaders } from "hono/secure-headers";
@@ -237,6 +238,10 @@ export default {
     // Never block scheduled Bin/Webhook maintenance if cleanup is unavailable.
     const scheduledAt = controller.scheduledTime ?? Date.now();
     const utc = new Date(scheduledAt);
+    if (Number.isFinite(controller.scheduledTime)) {
+      const [history] = await Promise.allSettled([sweepHistory(env, scheduledAt)]);
+      if (history.status === 'rejected') console.error('scheduled_history_sweep_failed', {requestId});
+    }
     if (utc.getUTCHours() === 3 && utc.getUTCMinutes() === 0) {
       const [loginCleanup] = await Promise.allSettled([pruneExpiredPasswordGuards(env, scheduledAt)]);
       if (loginCleanup.status === "rejected") console.error("scheduled_login_guard_cleanup_failed", { requestId });

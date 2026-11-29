@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { historyPolicySchema, versionPinsSchema } from './history-policy.ts';
 import { SystemError } from './system.ts';
 import { assertSchemaDefinition, assertSchemaValue, type JsonSchema } from './schema-validation.ts';
 import type { BackupPackage, RestoreRequest, RestoreResource, ImportMarker } from './backup-types.ts';
@@ -10,7 +11,7 @@ const common = { id: uuid, name: z.string().trim().min(1).max(160), description:
 // carry metadata the ordinary API could never produce or repair.
 const binSlug = z.string().regex(/^[a-z0-9][a-z0-9-_]{1,62}[a-z0-9]$/, 'invalid_slug').nullable().optional();
 const binTags = z.array(z.string().trim().min(1).max(32)).max(20).optional();
-const defaults = z.object({ defaultVisibility: z.enum(['private', 'public']), defaultTtlSeconds: z.number().int().min(1).max(31536000).nullable() }).strict();
+const defaults = z.object({ defaultVisibility: z.enum(['private', 'public']), defaultTtlSeconds: z.number().int().min(1).max(31536000).nullable(), defaultHistoryPolicy: historyPolicySchema.optional() }).strict();
 export const collectionMetaShape = z.object({ ...common, slug: z.string().min(1).max(240), status: z.enum(['active', 'deleted']) }).strict();
 export const schemaMetaShape = z.object({ ...common, currentRevision: positive, status: z.enum(['active', 'deleted']) }).strict();
 export const binMetaShape = z.object({ ...common, visibility: z.enum(['private', 'public']), collectionId: uuid.nullable(), schemaId: uuid.nullable(), schemaRevision: positive.nullable(), currentVersion: positive,
@@ -19,6 +20,7 @@ export const binMetaShape = z.object({ ...common, visibility: z.enum(['private',
   favorite: z.boolean().optional(),
   pinned: z.boolean().optional(),
   contentSearchMode: z.enum(['off', 'keys', 'all']).optional(),
+  historyPolicy: historyPolicySchema.optional(), versionPins: versionPinsSchema.optional(),
   publishedVersion: positive.nullable().optional(),
   publishedAt: date.nullable().optional(),
   size: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER), locked: z.boolean(), schemaLocked: z.boolean(), expiresAt: date.nullable(), deletedAt: date.optional(), deletionReason: z.enum(['manual', 'expired']).optional() }).strict();
@@ -68,6 +70,7 @@ function checkResource(r: RestoreResource) {
       // and it is only ever set together with its timestamp. A dangling
       // reference would restore "successfully" while published reads 404.
       if (m.publishedVersion != null && !versions.some(v => v.version === m.publishedVersion)) invalid();
+      if (m.versionPins?.some(pin => !versions.some(v => v.version === pin))) invalid();
       if ((m.publishedVersion == null) !== (m.publishedAt == null)) invalid();
     }
     for (const v of versions) { if (!Object.hasOwn(v, 'value')) invalid(); validateBusinessValue(v.value); }
