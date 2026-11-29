@@ -56,7 +56,28 @@ test('counter reservation competition cannot advance beyond the maximum safe int
   assert.equal((await restore(h,input)).status,200);const id=input.resource.data.meta.id,ns=kind==='bin'?'bins':'schemas',prefix=`${ns}/${id}/`,current=await (await h.request(`/${ns}/${id}`)).json();let competed=false;
   const env={...h.env,DATA:h.adapt({put:async(key,value,options)=>{if(!competed&&key.endsWith('/'+max+'.json')){competed=true;await h.bucket.put(key,value,options);return null;}return h.bucket.put(key,value,options);}})};
   const r=await h.request(`/${ns}/${id}`,{method:'PUT',headers:{'If-Match':current.etag},value:kind==='bin'?{value:true}:{name:'新模型',schema:true}},env);assert.equal(r.status,409);assert.equal((await r.json()).error,kind==='bin'?'version_limit_reached':'revision_limit_reached');assert.ok(competed);
-  const meta=(await (await h.bucket.get(prefix+'meta.json')).json());assert.equal(meta[kind==='bin'?'currentVersion':'currentRevision'],max-1);assert.ok((await h.bucket.list({prefix})).objects.filter(o=>!o.key.endsWith('meta.json')).every(o=>Number.isSafeInteger(Number(o.key.split('/').at(-1).slice(0,-5)))));
+  const meta=(await (await h.bucket.get(prefix+'meta.json')).json());assert.equal(meta[kind==='bin'?'currentVersion':'currentRevision'],max-1);
+  // The Bin allocator now has a separate CAS high-water mark, not a history
+  // body. Validate the complete namespace and its counter independently.
+  const historyPrefix=prefix+(kind==='bin'?'versions/':'revisions/');
+  const expectedKeys=[prefix+'meta.json',historyPrefix+(max-1)+'.json',historyPrefix+max+'.json'];
+  if(kind==='bin'){
+   const sequenceKey=prefix+'version-sequence.json';
+   expectedKeys.push(sequenceKey);
+   const sequence=await h.bucket.get(sequenceKey);
+   assert.ok(sequence,'reservation must persist even after an immutable write collision');
+   const counter=await sequence.json();
+   assert.ok(Number.isSafeInteger(counter.lastVersion));
+   assert.equal(counter.lastVersion,max,'reservation must stop at MAX_SAFE_INTEGER');
+  }
+  const files=(await h.bucket.list({prefix})).objects;
+  assert.deepEqual(files.map(o=>o.key).sort(),expectedKeys.sort(),'only canonical metadata, counter and valid history objects may exist');
+  assert.ok(files.filter(o=>o.key.startsWith(historyPrefix)).every(o=>Number.isSafeInteger(Number(o.key.slice(historyPrefix.length,-5)))));
+  const beforeRetry=files.map(o=>[o.key,o.etag]).sort((a,b)=>a[0].localeCompare(b[0]));
+  const retry=await h.request(`/${ns}/${id}`,{method:'PUT',headers:{'If-Match':current.etag},value:kind==='bin'?{value:true}:{name:'新模型',schema:true}});
+  assert.equal(retry.status,409);
+  assert.equal((await retry.json()).error,kind==='bin'?'version_limit_reached':'revision_limit_reached');
+  assert.deepEqual((await h.bucket.list({prefix})).objects.map(o=>[o.key,o.etag]).sort((a,b)=>a[0].localeCompare(b[0])),beforeRetry,'retry after exhaustion must not change any persisted object');
  }
 });
 
