@@ -2440,3 +2440,85 @@ test('history retention defaults, protection, no-op and cleanup CAS', async () =
   const next=await (await request(path+'/versions?limit=2&before=5')).json();assert.deepEqual(next.items.map(v=>v.version),[2,1]);
   assert.equal((await request(path+'/versions/3')).status,404);
 });
+
+async function agedHistoryForRace(count=5) {
+  const bin=await create({n:1}), id=bin.meta.id, path='/bins/'+id;
+  const old=new Date(Date.now()-96*3600000).toISOString();
+  let current=bin;
+  for(let n=1;n<=count;n++) {
+    if(n>1) {
+      const r=await request(path,{method:'PUT',etag:current.etag,value:{value:{n}}});
+      assert.equal(r.status,200);current=await r.json();
+    }
+    await bucket.put(`bins/${id}/versions/${String(n).padStart(6,'0')}.json`,JSON.stringify({n}),{customMetadata:{originalUploadedAt:old}});
+  }
+  const policy=await request(path+'/versions/policy',{method:'PATCH',etag:current.etag,value:{...bin.meta.historyPolicy,maxVersions:1}});
+  assert.equal(policy.status,200);
+  return {id,path,current:await (await request(path)).json()};
+}
+test('history audit: a delayed publish cannot pass CAS after prune claims and clears the intent (ETag ABA)', async () => {
+  const {id,path,current}=await agedHistoryForRace();
+  const key=`bins/${id}/versions/000001.json`;
+  let reached,release;
+  const waiting=new Promise(r=>{reached=r}),gate=new Promise(r=>{release=r});
+  const data=bucketProxy({get:async(k,...args)=>{
+    const object=await bucket.get(k,...args);
+    if(k===key){reached();await gate;}
+    return object;
+  }});
+  const publishing=nativeRequest(data,path+'/publish',{method:'POST',etag:current.etag,value:{version:1}});
+  await waiting;
+  try {
+    const prune=await request(path+'/versions/prune',{method:'POST',etag:current.etag,value:{versions:[1]}});
+    assert.equal(prune.status,200);assert.deepEqual(await prune.json(),{deleted:1,pending:false});
+    const after=await (await request(path)).json();
+    assert.notEqual(after.etag,current.etag,'completed cleanup must not recreate the old ETag');
+  } finally {release();}
+  assert.equal((await publishing).status,412);
+  const after=await (await request(path)).json();
+  assert.equal(after.meta.publishedVersion??null,null);assert.equal(await bucket.head(key),null);
+});
+test('history audit: delayed writes cannot recreate a pruned version number', async () => {
+  const {id,path,current}=await agedHistoryForRace(2);
+  let reached,release,blocked=false;
+  const waiting=new Promise(r=>{reached=r}),gate=new Promise(r=>{release=r});
+  const data=bucketProxy({get:async(k,...args)=>{
+    if(!blocked&&k===`bins/${id}/versions/000002.json`){blocked=true;reached();await gate;}
+    return bucket.get(k,...args);
+  }});
+  const saving=nativeRequest(data,path,{method:'PUT',etag:current.etag,value:{value:{late:true}}});
+  await waiting;
+  try {
+    let latest=current;
+    const old=new Date(Date.now()-96*3600000).toISOString();
+    for(let n=3;n<=5;n++){
+      const r=await request(path,{method:'PUT',etag:latest.etag,value:{value:{n}}});assert.equal(r.status,200);latest=await r.json();
+      await bucket.put(`bins/${id}/versions/${String(n).padStart(6,'0')}.json`,JSON.stringify({n}),{customMetadata:{originalUploadedAt:old}});
+    }
+    const prune=await request(path+'/versions/prune',{method:'POST',etag:latest.etag,value:{versions:[3]}});
+    assert.equal(prune.status,200);assert.deepEqual(await prune.json(),{deleted:1,pending:false});
+  } finally {release();}
+  assert.equal((await saving).status,412);
+  assert.equal(await bucket.head(`bins/${id}/versions/000003.json`),null);
+  assert.equal((await (await request(path)).json()).meta.currentVersion,5);
+  assert.ok((await (await bucket.get(`bins/${id}/version-sequence.json`)).json()).lastVersion>=6);
+});
+test('history audit: failed deletes keep intent; lock is blocked until safe resumption', async () => {
+  const {id,path,current}=await agedHistoryForRace();
+  const key=`bins/${id}/versions/000001.json`;
+  const data=bucketProxy({delete:async(keys)=>{
+    if(Array.isArray(keys)&&keys.includes(key))throw new Error('injected delete failure');
+    return bucket.delete(keys);
+  }});
+  const failed=await nativeRequest(data,path+'/versions/prune',{method:'POST',etag:current.etag,value:{versions:[1]}});
+  assert.equal(failed.status,200);assert.deepEqual(await failed.json(),{deleted:0,pending:true});
+  const latest=await (await request(path)).json();
+  assert.ok(await bucket.head(key));assert.equal((await request(path+'/versions/1')).status,404);
+  assert.equal((await request(path+'/meta',{method:'PATCH',etag:latest.etag,value:{locked:true}})).status,409);
+  assert.equal((await request(path+'/publish',{method:'POST',etag:latest.etag,value:{version:1}})).status,422);
+  const resumed=await request(path+'/versions/prune/resume',{method:'POST',etag:latest.etag});
+  assert.equal(resumed.status,200);assert.deepEqual(await resumed.json(),{deleted:1,pending:false});
+  assert.equal(await bucket.head(key),null);
+  const after=await (await request(path)).json();
+  assert.equal((await request(path+'/meta',{method:'PATCH',etag:after.etag,value:{locked:true}})).status,200);
+});

@@ -8,7 +8,7 @@ import { assertCollectionAvailable, getCollection, detachBinFromCollection } fro
 
 import { resolveSchemaBinding, assertBoundSchema } from "./schemas";
 import { SchemaError } from "../validation/schema";
-import { isActiveBin, normalizeEtag, type StoredBinMeta } from "./bin-state";
+import { isActiveBin, normalizeEtag, binVersionSequenceKey, type StoredBinMeta } from "./bin-state";
 export { normalizeEtag } from "./bin-state";
 import { binAliasKey, claimBinAlias, createBinAlias, readBinAlias, reconcileBinAliasToCanonical, releaseBinAlias, type BinAliasRecord } from "./bin-alias";
 export { binAliasKey, createBinAlias, rewriteBinAlias, claimBinAlias, type BinAliasRecord } from "./bin-alias";
@@ -43,7 +43,8 @@ export type BinMeta = {
   historyPolicy?: HistoryPolicy;
   versionPins?: number[];
   historyPrunePending?: number[];
-  versionAllocation?: 'sequential-v1';
+  /** A unique CAS generation on history mutations; prevents ETag ABA. */
+  historyRevision?: string;
 };
 
 export type BinRecord = {
@@ -106,38 +107,53 @@ function assertWritable(meta: BinMeta, etag: string, expectedEtag?: string) {
   }
 }
 
-async function appendVersion(bucket: R2Bucket, id: string, currentVersion: number, value: unknown, message?: string, sequential = false) {
-  let nextVersion = currentVersion + 1;
-  // Newly created namespaces never delete current/future numbers. A create-only
-  // fast path avoids LIST on normal saves; collisions/legacy imports use the
-  // conservative existing scan. No version number at or below current is reused.
-  if (sequential && Number.isSafeInteger(nextVersion)) {
-    const written = await putJson(bucket, versionKey(id, nextVersion), value, {
-      onlyIf: { etagDoesNotMatch: '*' }, customMetadata: message ? { message: message.slice(0,500) } : undefined,
-    });
-    if (written) return nextVersion;
-  }
-  let cursor: string | undefined;
-  do {
-    // Only key names matter here: customMetadata would inflate every LIST
-    // response for no consumer (listBinVersions reads it where it is used).
-    const page = await bucket.list({ prefix: `bins/${id}/versions/`, cursor });
-    for (const object of page.objects) {
-      const number = Number(object.key.split("/").pop()?.replace(/\.json$/, ""));
-      if (Number.isSafeInteger(number)) nextVersion = Math.max(nextVersion, number + 1);
+/**
+ * Reserve each version number in a separate R2 CAS high-water mark BEFORE
+ * writing the immutable body. It must never move backwards while the Bin
+ * exists, even if the metadata CAS loses or history GC deletes old bodies.
+ * This prevents delayed writers from recreating a pruned version number,
+ * without changing the externally visible metadata ETag during reservation.
+ */
+async function appendVersion(bucket: R2Bucket, id: string, currentVersion: number, value: unknown, message?: string) {
+  const sequenceKey = binVersionSequenceKey(id);
+  let floor = currentVersion + 1;
+  let scan = false;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const sequence = await getJson<{ lastVersion: number }>(bucket, sequenceKey);
+    if (sequence && (!Number.isSafeInteger(sequence.value.lastVersion) || sequence.value.lastVersion < 1))
+      throw new SystemError(503, 'version_sequence_unavailable');
+    // Legacy/restore initialization and unexpected collisions discover existing
+    // orphans once. Normal appends use only bounded reads and conditional PUTs.
+    if (!sequence || scan) {
+      let cursor: string | undefined;
+      do {
+        const page = await bucket.list({ prefix: `bins/${id}/versions/`, cursor });
+        for (const object of page.objects) {
+          const filename = object.key.split('/').pop()!;
+          if (!/^\d{6,}\.json$/.test(filename)) continue;
+          const number = Number(filename.slice(0,-5));
+          if (Number.isSafeInteger(number) && number > 0 && object.key === versionKey(id, number))
+            floor = Math.max(floor, number + 1);
+        }
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+      scan = false;
     }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
-  // Never overwrite an existing version, including an orphan from a failed CAS.
-  for (let attempt = 0; attempt < 8; attempt++, nextVersion++) {
-    if (!Number.isSafeInteger(nextVersion) || nextVersion < 1) throw new Error("version_limit_reached");
+    const nextVersion = Math.max(floor, (sequence?.value.lastVersion ?? 0) + 1);
+    if (!Number.isSafeInteger(nextVersion) || nextVersion < 1) throw new Error('version_limit_reached');
+    const reserved = await putJson(bucket, sequenceKey, {lastVersion: nextVersion}, {
+      onlyIf: sequence ? {etagMatches: normalizeEtag(sequence.etag)} : {etagDoesNotMatch: '*'},
+    });
+    if (!reserved) continue;
     const written = await putJson(bucket, versionKey(id, nextVersion), value, {
-      onlyIf: { etagDoesNotMatch: "*" },
-      customMetadata: message ? { message: message.slice(0, 500) } : undefined,
+      onlyIf: {etagDoesNotMatch: '*'},
+      customMetadata: message ? {message: message.slice(0,500)} : undefined,
     });
     if (written) return nextVersion;
+    floor = nextVersion + 1;
+    scan = true;
   }
-  throw new Error("etag_conflict");
+  throw new Error('etag_conflict');
 }
 
 export async function listBins(env: Env, options?: { tag?: string; favorite?: boolean; pinned?: boolean }): Promise<BinMeta[]> {
@@ -195,7 +211,6 @@ export async function cloneBin(
     schemaRevision: current.meta.schemaRevision ?? null,
     currentVersion: 1,
     historyPolicy: await getSettings(env).then(r => r.settings.defaultHistoryPolicy ?? DEFAULT_HISTORY_POLICY).catch(() => LEGACY_HISTORY_POLICY),
-    versionAllocation: 'sequential-v1',
     size: new TextEncoder().encode(json).byteLength,
     locked: false,
     schemaLocked: false,
@@ -275,7 +290,6 @@ export async function createBin(
     ...binding,
     currentVersion: 1,
     historyPolicy: defaults.historyPolicy,
-    versionAllocation: 'sequential-v1',
     size: new TextEncoder().encode(json).byteLength,
     locked: false,
     schemaLocked: input.schemaLocked ?? false,
@@ -420,7 +434,14 @@ export async function updateBin(
       return { meta: current.value, value: previous.value, etag: current.etag };
     }
   }
-  const nextVersion = await appendVersion(bucket, id, current.value.currentVersion, value, message, current.value.versionAllocation === 'sequential-v1');
+  let nextVersion: number;
+  try {
+    nextVersion = await appendVersion(bucket, id, current.value.currentVersion, value, message);
+  } catch (error) {
+    const latest = await getJson<StoredBinMeta>(bucket, metaKey(id));
+    if (latest && !isImportMarker(latest.value) && latest.value.purgeState) await bucket.delete(binVersionSequenceKey(id));
+    throw error;
+  }
   const now = new Date().toISOString();
   const json = JSON.stringify(value);
 
@@ -440,7 +461,7 @@ export async function updateBin(
   if (!written) {
     // A purge may have raced this in-flight append; don't leave its new orphan behind.
     const latest = await getJson<StoredBinMeta>(bucket, metaKey(id));
-    if (latest && !isImportMarker(latest.value) && latest.value.purgeState) await bucket.delete(versionKey(id, nextVersion));
+    if (latest && !isImportMarker(latest.value) && latest.value.purgeState) await bucket.delete([versionKey(id, nextVersion), binVersionSequenceKey(id)]);
     throw new Error("etag_conflict");
   }
 
@@ -560,6 +581,7 @@ export async function updateBinMetadata(
   if (!current) return null;
   const unlockOnly = input.locked === false && Object.keys(input).length === 1;
   assertWritable(unlockOnly ? { ...current.meta, locked: false } : current.meta, current.etag, expectedEtag);
+  if (input.locked === true && current.meta.historyPrunePending?.length) throw new SystemError(409, 'history_prune_pending');
   await assertCollectionAvailable(env, input.collectionId);
 
   const changedSlug = input.slug !== undefined && input.slug !== current.meta.slug;

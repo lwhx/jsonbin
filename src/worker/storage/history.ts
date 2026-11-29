@@ -1,4 +1,5 @@
 import { historyPolicySchema, LEGACY_HISTORY_POLICY, historyCandidates, type HistoryPolicy } from '../../shared/history-policy.ts';
+import { isImportMarker } from '../../shared/backup.ts';
 import { SystemError } from '../../shared/system.ts';
 import { binMetaKey, isActiveBin, normalizeEtag, type StoredBinMeta } from './bin-state';
 import { listBinVersions, type BinMeta } from './bins';
@@ -13,9 +14,9 @@ type SweepState = { day: string; cursor: string | null; done: boolean };
 const versionKey = (id: string, n: number) => 'bins/' + id + '/versions/' + String(n).padStart(6,'0') + '.json';
 const conflict = () => new SystemError(412, 'etag_conflict');
 
-async function snapshot(env: Env, id: string): Promise<Snapshot> {
+async function snapshot(env: Env, id: string, allowArchived = false): Promise<Snapshot> {
   const record = await getJson<StoredBinMeta>(requireDataBucket(env), binMetaKey(id));
-  if (!record || !isActiveBin(record.value) || record.value.purgeState) throw new SystemError(404,'not_found');
+  if (!record || isImportMarker(record.value) || record.value.purgeState || (!allowArchived && !isActiveBin(record.value))) throw new SystemError(404,'not_found');
   return { value: record.value, etag: record.etag };
 }
 function policyFor(meta: BinMeta): HistoryPolicy {
@@ -30,7 +31,10 @@ function writable(current: Snapshot, expected: string) {
   if (current.value.historyPrunePending?.length) throw new SystemError(409,'history_prune_pending');
 }
 async function save(env: Env, current: Snapshot, value: BinMeta) {
-  const result = await putJson(requireDataBucket(env), binMetaKey(value.id), value, {
+  // R2 ETags are content-based. Claiming then clearing a prune intent must
+  // never recreate the pre-prune ETag, or a delayed publisher/pin could commit
+  // a reference to an already deleted version (ABA).
+  const result = await putJson(requireDataBucket(env), binMetaKey(value.id), {...value, historyRevision:crypto.randomUUID()}, {
     onlyIf: { etagMatches: normalizeEtag(current.etag) },
   });
   if (!result) throw conflict();
@@ -67,10 +71,14 @@ export async function setVersionPin(env:Env,id:string,version:number,pinned:bool
 /** A CAS commit makes candidates unavailable before any irreversible deletion.
  * Publish, restore and pin operations cannot win with a stale metadata ETag.
  * A failed delete leaves a durable intent which is safe to retry. */
-async function finishPending(env:Env,id:string) {
-  const current = await snapshot(env,id);
+async function finishPending(env:Env,id:string,expected:string) {
+  // An accepted intent is irreversible. It can finish after expiration or
+  // archiving, but never start a fresh prune there or switch to a newer intent.
+  const current = await snapshot(env,id,true);
+  if (normalizeEtag(expected)!==normalizeEtag(current.etag)) throw conflict();
   const pending = current.value.historyPrunePending ?? [];
   if (!pending.length) return 0;
+  if (current.value.locked) throw new SystemError(423,'bin_locked');
   const pins = new Set(current.value.versionPins ?? []);
   if (pending.length > MAX_BATCH || pending.some(v=>!Number.isSafeInteger(v)||v<1||v>=current.value.currentVersion||v===current.value.publishedVersion||pins.has(v)))
     throw new SystemError(503,'history_prune_invalid');
@@ -90,15 +98,15 @@ export async function pruneHistory(env:Env,id:string,versions:number[],expected:
   const allowed = new Set(plan.candidates.map(v=>v.version));
   if (versions.some(v=>!allowed.has(v))) throw new SystemError(409,'history_version_protected');
   // Persist intent in the SAME canonical record used by publish/restore/lock.
-  await save(env,current,{...current.value,historyPrunePending:versions});
-  try { return {deleted: await finishPending(env,id), pending: false}; }
+  const claimedEtag = await save(env,current,{...current.value,historyPrunePending:versions});
+  try { return {deleted: await finishPending(env,id,claimedEtag), pending: false}; }
   catch { return {deleted:0,pending:true}; }
 }
 export async function resumeHistoryPrune(env:Env,id:string,expected:string) {
-  const current = await snapshot(env,id);
+  const current = await snapshot(env,id,true);
   if (!expected?.trim()) throw new SystemError(428,'precondition_required');
   if (normalizeEtag(expected)!==normalizeEtag(current.etag)) throw conflict();
-  return {deleted:await finishPending(env,id),pending:false};
+  return {deleted:await finishPending(env,id,current.etag),pending:false};
 }
 /** One bounded cursor page per 15-minute tick; start a new sweep once daily.
  * R2 is the cursor authority, not eventually consistent KV. */
@@ -115,10 +123,10 @@ export async function sweepHistory(env:Env,now:number) {
     const id = prefix.slice('bins/'.length,-1);
     if (!/^[0-9a-f-]{36}$/i.test(id)) continue;
     try {
-      const current = await snapshot(env,id);
+      const current = await snapshot(env,id,true);
       let deleted = 0;
-      if (current.value.historyPrunePending?.length) deleted += await finishPending(env,id);
-      if (!current.value.locked && current.value.historyPolicy && policyFor(current.value).mode!=='all') {
+      if (current.value.historyPrunePending?.length && !current.value.locked) deleted += await finishPending(env,id,current.etag);
+      if (isActiveBin(current.value,now) && !current.value.locked && current.value.historyPolicy && policyFor(current.value).mode!=='all') {
         const plan = await previewHistory(env,id,now);
         if (plan.candidates.length) deleted += (await pruneHistory(env,id,plan.candidates.map(v=>v.version),plan.etag,now)).deleted;
       }

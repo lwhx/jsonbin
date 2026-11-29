@@ -23,6 +23,9 @@ export class BinApiError extends Error {
       schema_locked: "模型绑定已锁定，请先单独解除模型锁定并保存。",
       schema_unavailable: "模型已删除或不可用，请重新选择。",
       schema_required: "请先绑定数据模型，再锁定或升级修订。",
+      history_prune_pending: "历史清理尚未完成，请先继续清理后再操作。",
+      history_version_protected: "版本已受保护或清理候选已变化，请刷新后重新预览。",
+      history_scan_limit: "历史版本超过单次扫描上限，请联系管理员处理。",
     };
     super((code && schemaMessages[code]) || messages[status] || "操作失败，请稍后重试。当前草稿已保留。");
     this.status = status; this.issues = issues;
